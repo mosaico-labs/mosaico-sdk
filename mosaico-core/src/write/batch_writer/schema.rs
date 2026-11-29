@@ -52,18 +52,10 @@ pub(super) fn unmasked_nulls(
             unmasked_nulls(values, entries, Some(&mask)).map(path)
         }
         DataType::FixedSizeList(item, size) => {
-            let list = array.as_fixed_size_list();
-            let values = list.values();
+            let values = array.as_fixed_size_list().values();
             let size = usize::try_from(*size).unwrap_or(0);
-            let mut valid = BooleanBufferBuilder::new(values.len());
-            for row in 0..list.len() {
-                let start = usize::try_from(list.value_offset(row)).unwrap_or(0);
-                valid.append_n(start.saturating_sub(valid.len()), false);
-                valid.append_n(size, mask.is_none_or(|mask| mask.is_valid(row)));
-            }
-            valid.append_n(values.len().saturating_sub(valid.len()), false);
-            let mask = NullBuffer::new(valid.finish());
-            unmasked_nulls(values.as_ref(), item, Some(&mask)).map(path)
+            let mask = mask.map(|mask| mask.expand(size));
+            unmasked_nulls(values.as_ref(), item, mask.as_ref()).map(path)
         }
         _ => None,
     }
@@ -96,7 +88,7 @@ fn has_required(data_type: &DataType) -> bool {
     }
 }
 
-pub(super) fn plain_schema(schema: &Schema) -> SchemaRef {
+pub(crate) fn plain_schema(schema: &Schema) -> SchemaRef {
     let fields: Vec<FieldRef> = schema.fields().iter().map(plain_field).collect();
     Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
@@ -287,6 +279,39 @@ mod tests {
     fn null_item_in_null_list() {
         let (array, field) = items(Some(vec![true, false]));
         assert_eq!(unmasked_nulls(array.as_ref(), &field, None), None);
+    }
+
+    fn fixed(valid: Option<Vec<bool>>) -> (ArrayRef, Field) {
+        let item = Arc::new(Field::new("item", DataType::Int64, false));
+        let values = Int64Array::from(vec![Some(1), Some(2), None, Some(4), Some(5), Some(6)]);
+        let mut data = ArrayData::builder(DataType::FixedSizeList(item.clone(), 2))
+            .len(3)
+            .add_child_data(values.into_data());
+        if let Some(valid) = valid {
+            data = data.nulls(Some(NullBuffer::from(valid)));
+        }
+        let array = make_array(unsafe { data.build_unchecked() });
+        (
+            array,
+            Field::new("fixed", DataType::FixedSizeList(item, 2), true),
+        )
+    }
+
+    #[test]
+    fn null_item_in_fixed_list() {
+        let (array, field) = fixed(None);
+        let found = |array: ArrayRef| unmasked_nulls(array.as_ref(), &field, None);
+        assert_eq!(found(array.clone()), Some("fixed.item".to_owned()));
+        assert_eq!(found(array.slice(0, 1)), None);
+        assert_eq!(found(array.slice(1, 2)), Some("fixed.item".to_owned()));
+        assert_eq!(found(array.slice(2, 1)), None);
+        let (array, field) = fixed(Some(vec![true, false, true]));
+        assert_eq!(unmasked_nulls(array.as_ref(), &field, None), None);
+        let (array, field) = fixed(Some(vec![false, true, true]));
+        assert_eq!(
+            unmasked_nulls(array.slice(1, 2).as_ref(), &field, None),
+            Some("fixed.item".to_owned())
+        );
     }
 
     #[test]

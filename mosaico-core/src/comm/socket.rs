@@ -2,27 +2,29 @@ use std::io::{self, IoSlice};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
-use http::Uri;
+use std::time::Duration;
+
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::connect::dns::GaiResolver;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tower::util::MapResponse;
 
 const FLUSH_AT: usize = 256 << 10;
 
-pub(crate) async fn connect(uri: Uri) -> io::Result<TokioIo<BufferedWrites<TcpStream>>> {
-    let host = uri
-        .host()
-        .unwrap_or_default()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    let port = match uri.port_u16() {
-        Some(port) => port,
-        None if uri.scheme_str() == Some("https") => 443,
-        None => 80,
-    };
-    let stream = TcpStream::connect((host, port)).await?;
-    stream.set_nodelay(true)?;
-    Ok(TokioIo::new(BufferedWrites::new(stream)))
+pub(crate) type Io = TokioIo<BufferedWrites<TcpStream>>;
+pub(crate) type Connector<R = GaiResolver> =
+    MapResponse<HttpConnector<R>, fn(TokioIo<TcpStream>) -> Io>;
+
+pub(crate) fn connector<R>(resolver: R, timeout: Option<Duration>) -> Connector<R> {
+    let mut http = HttpConnector::new_with_resolver(resolver);
+    http.enforce_http(false);
+    http.set_nodelay(true);
+    http.set_connect_timeout(timeout);
+    MapResponse::new(http, |io| {
+        TokioIo::new(BufferedWrites::new(io.into_inner()))
+    })
 }
 
 pub(crate) struct BufferedWrites<T> {
@@ -131,7 +133,11 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use hyper_util::client::legacy::connect::dns::Name;
     use tokio::io::AsyncWriteExt;
+    use tower::ServiceExt;
+
+    use http::Uri;
 
     use super::*;
 
@@ -216,6 +222,26 @@ mod tests {
         let mut buf = ReadBuf::new(&mut space);
         assert!(Pin::new(&mut io).poll_read(&mut cx, &mut buf).is_pending());
         assert_eq!(io.inner.data, b"client hello");
+    }
+
+    #[tokio::test]
+    async fn skips_silent_address() {
+        let good = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = good.local_addr().unwrap().port();
+        let silent = std::net::SocketAddr::from(([127, 0, 0, 2], port));
+        let probe = tokio::time::timeout(Duration::from_millis(200), TcpStream::connect(silent));
+        if probe.await.is_ok() {
+            return;
+        }
+        let addrs = vec![silent, good.local_addr().unwrap()];
+        let resolver = tower::service_fn(move |_: Name| {
+            let addrs = addrs.clone();
+            async move { Ok::<_, io::Error>(addrs.into_iter()) }
+        });
+        let uri: Uri = format!("http://mosaicod.test:{port}").parse().unwrap();
+        let connecting = connector(resolver, Some(Duration::from_millis(400))).oneshot(uri);
+        let connected = tokio::time::timeout(Duration::from_secs(1), connecting).await;
+        assert!(matches!(connected, Ok(Ok(_))));
     }
 
     #[tokio::test]

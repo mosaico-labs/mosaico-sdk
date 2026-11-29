@@ -54,6 +54,10 @@ pub trait Encode: Ontology {
 
     fn fields() -> Fields;
     fn size(&self) -> usize;
+
+    fn check(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub trait RecordBuilder<T>: Default + Send + 'static {

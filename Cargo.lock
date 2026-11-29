@@ -994,6 +994,7 @@ dependencies = [
  "bytes",
  "futures",
  "h2",
+ "half",
  "http",
  "hyper-util",
  "mosaicod-proto",

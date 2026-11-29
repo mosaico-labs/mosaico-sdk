@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
 
-use crate::error::{Error, ErrorKind, Result};
+use crate::error::Result;
 use crate::read::batch_reader::BatchReader;
 use crate::scope::{self, Token};
 use crate::time::Timestamp;
@@ -124,7 +124,7 @@ impl TopicBatchStreamer {
 
     pub(crate) fn ensure_open(&self) -> Result<()> {
         if self.token.is_closed() {
-            return Err(Error::new(ErrorKind::Closed, "stream closed"));
+            return Err(self.token.closed("stream"));
         }
         Ok(())
     }
@@ -138,6 +138,7 @@ mod tests {
     use arrow_schema::{DataType, Field};
 
     use super::*;
+    use crate::error::ErrorKind;
     use crate::read::batch_reader::testing::{Tail, streamer};
 
     fn schema() -> SchemaRef {

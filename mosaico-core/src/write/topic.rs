@@ -14,8 +14,9 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::ontology::{Encode, Format, TIMESTAMP_COLUMN};
 use crate::time::Timestamp;
 use crate::write::batch_writer::{BatchWriter, estimate};
-use crate::write::rows::{BatchRows, Chunk, Ready, RowBuffer, Rows};
+use crate::write::rows::{BatchRows, Chunk, Ready, RowBuffer, Rows, ValueRows};
 use crate::write::session::interrupted_error;
+use crate::write::values::RowValue;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -110,6 +111,19 @@ impl TopicWriter {
         let mut guard = self.topic.slot.lock().await;
         let slot = self.topic.open(&mut guard).await?;
         let result = self.topic.push_row(slot, row).await;
+        self.topic.settle(&mut guard, result).await.map(drop)
+    }
+
+    #[doc(hidden)]
+    pub async fn push_values(
+        &self,
+        timestamp_ns: impl Into<Timestamp>,
+        values: &[RowValue],
+    ) -> Result<()> {
+        let timestamp_ns = timestamp_ns.into().as_ns();
+        let mut guard = self.topic.slot.lock().await;
+        let slot = self.topic.open(&mut guard).await?;
+        let result = self.topic.push_values(slot, timestamp_ns, values).await;
         self.topic.settle(&mut guard, result).await.map(drop)
     }
 
@@ -593,6 +607,7 @@ impl TopicState {
             slot.writer.check_shape(buffer.schema())?;
             Some(Box::new(buffer))
         };
+        value.check()?;
         let size = value.size();
         if !self.fits(slot.writer.record_limit(), size).await {
             return Ok(false);
@@ -637,6 +652,45 @@ impl TopicState {
             return Err(other_buffer());
         };
         buffer.append(row, size);
+        self.appended(slot, timestamp_ns).await
+    }
+
+    async fn push_values(
+        &self,
+        slot: &mut Slot,
+        timestamp_ns: i64,
+        values: &[RowValue],
+    ) -> Result<bool> {
+        self.admit(slot, timestamp_ns)?;
+        let reuse = slot
+            .rows
+            .as_mut()
+            .is_some_and(|rows| rows.as_any().is::<ValueRows>());
+        let fresh = if reuse {
+            None
+        } else {
+            let buffer = ValueRows::new(slot.writer.schema().clone())?;
+            slot.writer.check_shape(buffer.schema())?;
+            Some(buffer)
+        };
+        let size = match &fresh {
+            Some(buffer) => buffer.check(values)?,
+            None => slot
+                .rows
+                .as_mut()
+                .and_then(|rows| rows.as_any().downcast_mut::<ValueRows>())
+                .ok_or_else(other_buffer)?
+                .check(values)?,
+        };
+        if !self.fits(slot.writer.record_limit(), size).await {
+            return Ok(false);
+        }
+        let fresh = fresh.map(|buffer| Box::new(buffer) as Box<dyn Rows>);
+        let rows = self.switch_rows(slot, fresh).await?;
+        let Some(buffer) = rows.as_any().downcast_mut::<ValueRows>() else {
+            return Err(other_buffer());
+        };
+        buffer.append(timestamp_ns, values, size);
         self.appended(slot, timestamp_ns).await
     }
 
@@ -1210,7 +1264,7 @@ mod tests {
     }
 
     macro_rules! empty_record {
-        ($name:ident, $tag:literal, $format:expr, $size:expr) => {
+        ($name:ident, $tag:literal, $format:expr, $size:expr, $check:expr) => {
             struct $name;
 
             impl Ontology for $name {
@@ -1240,14 +1294,35 @@ mod tests {
                 fn size(&self) -> usize {
                     $size
                 }
+
+                fn check(&self) -> Result<()> {
+                    $check
+                }
             }
         };
     }
 
-    empty_record!(Empty, "Empty", Format::Default, 8);
-    empty_record!(Other, "Other", Format::Default, 8);
-    empty_record!(HugeOther, "Other", Format::Default, 1 << 21);
-    empty_record!(RaggedEmpty, "Empty", Format::Ragged, 8);
+    empty_record!(Empty, "Empty", Format::Default, 8, Ok(()));
+    empty_record!(Other, "Other", Format::Default, 8, Ok(()));
+    empty_record!(HugeOther, "Other", Format::Default, 1 << 21, Ok(()));
+    empty_record!(RaggedEmpty, "Empty", Format::Ragged, 8, Ok(()));
+    empty_record!(
+        Invalid,
+        "Empty",
+        Format::Default,
+        8,
+        Err(Error::invalid_argument("invalid value"))
+    );
+
+    #[tokio::test]
+    async fn push_checks_value() {
+        let writer = offline_writer(TopicLevelErrorPolicy::Raise);
+        let error = writer.push(1, &Invalid).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+        assert_eq!(error.to_string(), "invalid value");
+        assert_eq!(writer.dropped_record_count(), 0);
+        writer.push(1, &Empty).await.unwrap();
+    }
 
     #[tokio::test]
     async fn push_checks_tag_and_format() {

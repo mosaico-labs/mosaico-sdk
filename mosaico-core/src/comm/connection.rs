@@ -9,7 +9,9 @@ use arrow_ipc::CompressionType;
 use arrow_ipc::writer::IpcWriteOptions;
 use arrow_schema::Schema;
 use futures::Stream;
+use hyper_util::client::legacy::connect::dns::GaiResolver;
 use prost::Message;
+use prost::bytes::Bytes;
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
 use tonic::codec::CompressionEncoding;
@@ -358,7 +360,14 @@ impl Connection {
         }
         let endpoint = configure(endpoint, options.connect_timeout, KEEPALIVE_INTERVAL);
         let channel = open_channel(&endpoint);
-        let info = wait_for_info(&channel, &api_key, &address, options.connect_timeout).await?;
+        let info = wait_for_info(
+            &channel,
+            &api_key,
+            options.compression,
+            &address,
+            options.connect_timeout,
+        )
+        .await?;
         let client = flight_client(channel.clone(), &api_key, &info, options.compression);
         let readers = Arc::new(Readers {
             endpoint: endpoint.clone(),
@@ -427,7 +436,7 @@ impl Connection {
         self.readers(1).await.swap_remove(0)
     }
 
-    pub(crate) fn writer(&self) -> Connection {
+    pub(crate) fn long_stream(&self) -> Connection {
         if self.scope.is_closed() {
             return self.clone();
         }
@@ -514,18 +523,14 @@ impl Connection {
 
     pub(crate) fn ensure_open(&self) -> Result<()> {
         if self.scope.is_closed() {
-            return Err(Error::new(ErrorKind::Closed, "client closed"));
+            return Err(Error::closed("client"));
         }
         Ok(())
     }
 
     async fn call<T>(&self, call: impl Future<Output = Result<T>>) -> Result<T> {
         self.ensure_open()?;
-        self.scope
-            .token()
-            .run_until_closed(call)
-            .await
-            .unwrap_or_else(|| Err(Error::new(ErrorKind::Closed, "client closed")))
+        self.scope.token().run(call, "client").await
     }
 
     pub(crate) async fn get_flight_info(&self, descriptor: FlightDescriptor) -> Result<FlightInfo> {
@@ -576,13 +581,21 @@ impl Connection {
         .await
     }
 
-    pub(crate) async fn do_action(
+    pub(crate) async fn do_action(&self, action: ActionKind, body: Vec<u8>) -> Result<Vec<Bytes>> {
+        self.call(each_body(self.client.clone(), action, body, Ok))
+            .await
+    }
+
+    pub(crate) async fn do_action_each<T>(
         &self,
         action: ActionKind,
         body: Vec<u8>,
-    ) -> Result<Vec<Vec<u8>>> {
-        self.call(do_action(self.client.clone(), action, body))
-            .await
+        mut decode: impl FnMut(&[u8]) -> Result<T>,
+    ) -> Result<Vec<T>> {
+        self.call(each_body(self.client.clone(), action, body, |body| {
+            decode(&body)
+        }))
+        .await
     }
 
     pub(crate) async fn action<R: Message + Default>(
@@ -590,11 +603,13 @@ impl Connection {
         action: ActionKind,
         request: &impl Message,
     ) -> Result<R> {
-        let bodies = self.do_action(action, request.encode_to_vec()).await?;
-        let body = bodies
-            .first()
+        let body = self
+            .do_action(action, request.encode_to_vec())
+            .await?
+            .into_iter()
+            .next()
             .ok_or_else(|| Error::new(ErrorKind::Protocol, format!("empty '{action}' response")))?;
-        R::decode(body.as_slice()).map_err(|e| {
+        R::decode(body).map_err(|e| {
             Error::new(ErrorKind::Protocol, format!("invalid '{action}' response")).with_source(e)
         })
     }
@@ -636,7 +651,7 @@ impl Readers {
         let mut best: Option<Duration> = None;
         for _ in 0..RTT_PROBES {
             let started = Instant::now();
-            let probe = read_info(&self.channel, &self.api_key);
+            let probe = read_info(&self.channel, &self.api_key, self.compression);
             match tokio::time::timeout_at(deadline, probe).await {
                 Ok(Ok(_)) => {
                     let rtt = started.elapsed();
@@ -794,23 +809,34 @@ impl Connection {
     }
 }
 
-async fn do_action(mut client: Client, action: ActionKind, body: Vec<u8>) -> Result<Vec<Vec<u8>>> {
+async fn each_body<T>(
+    mut client: Client,
+    action: ActionKind,
+    body: Vec<u8>,
+    mut each: impl FnMut(Bytes) -> Result<T>,
+) -> Result<Vec<T>> {
     let response = client.do_action(Action::new(action.as_str(), body)).await?;
     let mut results = response.into_inner();
-    let mut bodies = Vec::new();
+    let mut items = Vec::new();
     while let Some(result) = results.message().await? {
-        bodies.push(result.body.to_vec());
+        items.push(each(result.body)?);
     }
-    Ok(bodies)
+    Ok(items)
 }
 
-async fn read_info(channel: &Channel, api_key: &ApiKey) -> Result<ServerInfo> {
+async fn read_info(
+    channel: &Channel,
+    api_key: &ApiKey,
+    compression: Compression,
+) -> Result<ServerInfo> {
     let client = FlightServiceClient::with_interceptor(channel.clone(), api_key.clone());
-    let bodies = do_action(client, ActionKind::Info, Vec::new()).await?;
-    let body = bodies
-        .first()
+    let client = compressed(client, compression);
+    let body = each_body(client, ActionKind::Info, Vec::new(), Ok)
+        .await?
+        .into_iter()
+        .next()
         .ok_or_else(|| Error::new(ErrorKind::Protocol, "empty info response"))?;
-    let info = proto::responses::ServerInfo::decode(body.as_slice())
+    let info = proto::responses::ServerInfo::decode(body)
         .map_err(|e| Error::new(ErrorKind::Protocol, "invalid info response").with_source(e))?;
     let config = info
         .config
@@ -841,6 +867,7 @@ async fn read_info(channel: &Channel, api_key: &ApiKey) -> Result<ServerInfo> {
 async fn wait_for_info(
     channel: &Channel,
     api_key: &ApiKey,
+    compression: Compression,
     address: &str,
     timeout: Duration,
 ) -> Result<ServerInfo> {
@@ -852,7 +879,7 @@ async fn wait_for_info(
     })?;
     let mut last = None;
     loop {
-        match tokio::time::timeout_at(deadline, read_info(channel, api_key)).await {
+        match tokio::time::timeout_at(deadline, read_info(channel, api_key, compression)).await {
             Ok(Ok(info)) => return Ok(info),
             Ok(Err(e)) if e.kind() == ErrorKind::Connection => last = Some(e),
             Ok(Err(e)) => return Err(e),
@@ -889,7 +916,8 @@ fn to_usize(size: u64) -> usize {
 }
 
 fn open_channel(endpoint: &Endpoint) -> Channel {
-    endpoint.connect_with_connector_lazy(tower::service_fn(super::socket::connect))
+    let connector = super::socket::connector(GaiResolver::new(), endpoint.get_connect_timeout());
+    endpoint.connect_with_connector_lazy(connector)
 }
 
 fn flight_client(
@@ -901,6 +929,10 @@ fn flight_client(
     let client = FlightServiceClient::with_interceptor(channel, api_key.clone())
         .max_decoding_message_size(to_usize(info.config.grpc_max_encode_message_size))
         .max_encoding_message_size(to_usize(info.config.grpc_max_decode_message_size));
+    compressed(client, compression)
+}
+
+fn compressed(client: Client, compression: Compression) -> Client {
     match compression {
         Compression::Gzip => client
             .send_compressed(CompressionEncoding::Gzip)
@@ -1154,11 +1186,11 @@ mod tests {
     async fn writers_spill_lanes() {
         let connection = Connection::offline(1 << 20).with_max_streams(4);
         let single = connection.reader().await;
-        let writers: Vec<Connection> = (0..9).map(|_| connection.writer()).collect();
+        let writers: Vec<Connection> = (0..9).map(|_| connection.long_stream()).collect();
         assert_eq!(connection.lane_streams(), [4, 4, 2]);
         assert_eq!(connection.main_committed(), u64::from(STREAM_WINDOW));
         drop(single);
-        let again = connection.writer();
+        let again = connection.long_stream();
         assert_eq!(connection.lane_streams(), [4, 4, 2]);
         drop((writers, again));
         assert_eq!(connection.lane_streams(), [0, 0, 0]);
@@ -1203,7 +1235,7 @@ mod tests {
         connection.do_action(ActionKind::Info, Vec::new()).await?;
         let mut held = Vec::new();
         for _ in 0..20 {
-            let writer = connection.writer();
+            let writer = connection.long_stream();
             let put = writer.do_put(futures::stream::pending()).await?;
             held.push((writer, Some(put), None));
         }

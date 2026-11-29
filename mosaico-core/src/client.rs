@@ -5,6 +5,7 @@ use crate::error::{ErrorKind, Result};
 use crate::listing::{self, PageStart, SequenceNames, SequenceOrder, SequencePage};
 use crate::locator::{self, sequence_name};
 use crate::metadata::UserMetadata;
+use crate::query::{Query, QueryResponse};
 use crate::read::sequence::SequenceHandler;
 use crate::read::topic::TopicHandler;
 use crate::write::sequence::SequenceWriter;
@@ -122,6 +123,10 @@ impl MosaicoClient {
         self.connection
             .action_empty(ActionKind::SessionDelete, &request)
             .await
+    }
+
+    pub async fn query(&self, query: &Query) -> Result<QueryResponse> {
+        QueryResponse::run(&self.connection, query).await
     }
 
     pub async fn sequence_exists(&self, sequence_name: &str) -> Result<bool> {

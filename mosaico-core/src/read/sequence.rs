@@ -137,6 +137,10 @@ impl SequenceHandler {
             .max()
     }
 
+    pub fn total_size_bytes(&self) -> u64 {
+        self.topics.iter().map(TopicHandler::total_size_bytes).sum()
+    }
+
     pub fn topic_handler(&self, topic_name: &str) -> Result<TopicHandler> {
         self.connection.ensure_open()?;
         let topic = locator::topic_name(topic_name);
@@ -196,9 +200,11 @@ impl SequenceHandler {
         let topics = self.check(topics)?;
         let token = self.scope.token();
         let streams = token
-            .run_until_closed(open_streams(&self.connection, &topics, range))
-            .await
-            .unwrap_or_else(|| Err(Error::new(ErrorKind::Closed, "stream closed")))?;
+            .run(
+                open_streams(&self.connection, &topics, range),
+                "sequence handler",
+            )
+            .await?;
         SequenceWindowStreamer::new(topics, streams, WINDOW_ROWS, token)
     }
 
@@ -207,13 +213,11 @@ impl SequenceHandler {
         let fresh = self
             .scope
             .token()
-            .run_until_closed(Self::fetch(
-                &self.connection,
-                self.scope.clone(),
-                &self.name,
-            ))
-            .await
-            .unwrap_or_else(|| Err(Error::new(ErrorKind::Closed, "sequence handler closed")))?;
+            .run(
+                Self::fetch(&self.connection, self.scope.clone(), &self.name),
+                "sequence handler",
+            )
+            .await?;
         *self = fresh;
         Ok(())
     }
@@ -451,7 +455,9 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(opened.err().unwrap().kind(), ErrorKind::Closed);
+        let error = opened.err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Closed);
+        assert_eq!(error.to_string(), "sequence handler closed");
     }
 
     #[tokio::test]

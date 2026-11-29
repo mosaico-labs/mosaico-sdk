@@ -6,6 +6,8 @@ use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
 use tokio_util::sync::CancellationToken;
 
+use crate::error::{Error, Result};
+
 static CLOSES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn closes() -> u64 {
@@ -86,6 +88,27 @@ impl Token {
     pub(crate) async fn run_until_closed<F: Future>(&self, future: F) -> Option<F::Output> {
         self.cancel.run_until_cancelled(future).await
     }
+
+    pub(crate) async fn run<T>(
+        &self,
+        future: impl Future<Output = Result<T>>,
+        what: &str,
+    ) -> Result<T> {
+        self.run_until_closed(future)
+            .await
+            .unwrap_or_else(|| Err(self.closed(what)))
+    }
+
+    pub(crate) fn closed(&self, what: &str) -> Error {
+        let mut root = self;
+        while let Some(parent) = root.parent.as_deref() {
+            root = parent;
+        }
+        match root.closed.load(Ordering::Acquire) {
+            true => Error::closed("client"),
+            false => Error::closed(what),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -156,6 +179,24 @@ mod tests {
         assert!(!handler.token().is_closed());
         root.close();
         assert!(handler.token().is_closed());
+    }
+
+    #[test]
+    fn closed_names_client() {
+        let root = Scope::root();
+        let handler = root.child();
+        let token = handler.token();
+        handler.close();
+        assert_eq!(
+            token.closed("sequence handler").to_string(),
+            "sequence handler closed"
+        );
+        let token = handler.token();
+        root.close();
+        assert_eq!(
+            token.closed("sequence handler").to_string(),
+            "client closed"
+        );
     }
 
     #[tokio::test]

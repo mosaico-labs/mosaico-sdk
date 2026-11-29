@@ -6,11 +6,13 @@ use crate::error::{Error, Result};
 use crate::ontology::TIMESTAMP_COLUMN;
 
 pub(crate) fn check_schema(schema: &Schema) -> Result<()> {
-    match schema
-        .field_with_name(TIMESTAMP_COLUMN)
-        .map(|field| field.data_type())
-    {
-        Ok(DataType::Int64) => {}
+    match schema.field_with_name(TIMESTAMP_COLUMN) {
+        Ok(field) if field.data_type() == &DataType::Int64 && !field.is_nullable() => {}
+        Ok(field) if field.data_type() == &DataType::Int64 => {
+            return Err(Error::schema(format!(
+                "the '{TIMESTAMP_COLUMN}' column must not be nullable"
+            )));
+        }
         _ => {
             return Err(Error::schema(format!(
                 "schema must have a '{TIMESTAMP_COLUMN}' column of type Int64"
@@ -108,6 +110,15 @@ mod tests {
         assert!(rejected(&missing).contains("'timestamp_ns' column of type Int64"));
         let wrong = Schema::new(vec![Field::new(TIMESTAMP_COLUMN, DataType::Int32, false)]);
         assert!(rejected(&wrong).contains("'timestamp_ns' column of type Int64"));
+    }
+
+    #[test]
+    fn rejects_nullable_timestamp() {
+        let nullable = Schema::new(vec![Field::new(TIMESTAMP_COLUMN, DataType::Int64, true)]);
+        assert_eq!(
+            rejected(&nullable),
+            "the 'timestamp_ns' column must not be nullable"
+        );
     }
 
     #[test]

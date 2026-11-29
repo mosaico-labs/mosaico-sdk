@@ -24,11 +24,11 @@ use crate::scope::Token;
 use crate::write::session::{Interrupter, interrupted_error};
 use crate::write::topic::{FlushPolicy, Reporter};
 
-pub(crate) use self::encoder::estimate;
+pub use self::encoder::estimate;
 use self::encoder::{Encoder, split};
 use self::pending::Pending;
-pub(crate) use self::schema::Conversion;
-use self::schema::{plain_schema, relabel, shape, shape_of, unmasked_nulls};
+pub(crate) use self::schema::{Conversion, plain_schema};
+use self::schema::{relabel, shape, shape_of, unmasked_nulls};
 
 const IN_FLIGHT: usize = 2;
 const PIECE_COST: usize = 256;
@@ -150,7 +150,7 @@ impl BatchWriter {
         let encode = encode_loop(receiver, header, pending, encoding, Some(pressure));
         let ended = Arc::new(AtomicBool::new(false));
         let upload = upload(
-            connection.writer(),
+            connection.long_stream(),
             Outgoing {
                 frames: outgoing,
                 pressure: Some(connection.write_budget().pressure()),
@@ -196,6 +196,10 @@ impl BatchWriter {
             interrupter,
             task: Some(task),
         }
+    }
+
+    pub(crate) fn schema(&self) -> &SchemaRef {
+        &self.schema
     }
 
     pub(crate) fn target_bytes(&self) -> usize {

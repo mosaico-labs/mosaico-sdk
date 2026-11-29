@@ -162,7 +162,7 @@ impl MergeReader {
 
     pub(crate) fn ensure_open(&mut self) -> Result<()> {
         if self.closed {
-            return Err(Error::new(ErrorKind::Closed, "stream closed"));
+            return Err(self.token.closed("stream"));
         }
         let closes = scope::closes();
         if closes == self.checked {
@@ -170,7 +170,7 @@ impl MergeReader {
         }
         if self.token.is_closed() {
             self.close();
-            return Err(Error::new(ErrorKind::Closed, "stream closed"));
+            return Err(self.token.closed("stream"));
         }
         if let Err(e) = self.heads.iter().try_for_each(|h| h.stream.ensure_open()) {
             self.close();

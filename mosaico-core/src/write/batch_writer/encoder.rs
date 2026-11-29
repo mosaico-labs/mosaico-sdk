@@ -82,7 +82,7 @@ pub(super) fn split(batch: RecordBatch, target: usize) -> Vec<(RecordBatch, usiz
         .collect()
 }
 
-pub(crate) fn estimate(batch: &RecordBatch) -> usize {
+pub fn estimate(batch: &RecordBatch) -> usize {
     batch
         .columns()
         .iter()

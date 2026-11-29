@@ -31,10 +31,8 @@ impl<T: Ontology> TopicDataStreamer<T> {
 
     pub async fn next(&mut self) -> Result<Option<Message<'_, T>>> {
         self.batches.ensure_open()?;
-        let current = loop {
-            if let Some(current) = self.current.take().filter(|c| c.row < c.timestamps.len()) {
-                break self.current.insert(current);
-            }
+        while (self.current.as_ref()).is_none_or(|c| c.row >= c.timestamps.len()) {
+            self.current = None;
             let Some(batch) = self.batches.next_batch().await? else {
                 return Ok(None);
             };
@@ -45,6 +43,9 @@ impl<T: Ontology> TopicDataStreamer<T> {
                     return Err(e);
                 }
             }
+        }
+        let Some(current) = self.current.as_mut() else {
+            return Ok(None);
         };
         let row = current.row;
         current.row += 1;

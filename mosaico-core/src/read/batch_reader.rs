@@ -91,15 +91,8 @@ impl Drop for BatchReader {
 
 async fn read_schema(decoder: &mut FlightDataDecoder) -> Result<SchemaRef> {
     while let Some(data) = decoder.next().await {
-        match data?.payload {
-            DecodedPayload::Schema(schema) => return Ok(schema),
-            DecodedPayload::None => {}
-            DecodedPayload::RecordBatch(_) => {
-                return Err(Error::new(
-                    ErrorKind::Protocol,
-                    "record batch before the schema",
-                ));
-            }
+        if let DecodedPayload::Schema(schema) = data?.payload {
+            return Ok(schema);
         }
     }
     Err(Error::new(
@@ -255,6 +248,24 @@ mod tests {
             rows.push(batch.num_rows());
         }
         assert_eq!(rows, [2, 1]);
+    }
+
+    #[tokio::test]
+    async fn batch_before_schema() {
+        let schema = Schema::new(vec![Field::new("timestamp_ns", DataType::Int64, false)]);
+        let batch = RecordBatch::try_new(
+            Arc::new(schema.clone()),
+            vec![Arc::new(Int64Array::from(vec![1]))],
+        )
+        .unwrap();
+        let data = arrow_flight::utils::batches_to_flight_data(&schema, vec![batch]).unwrap();
+        let decoder = FlightDataDecoder::new(stream::iter(data.into_iter().skip(1).map(Ok)));
+        let error = BatchReader::start(decoder, Scope::root().token())
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), crate::error::ErrorKind::Stream);
+        assert!(error.to_string().contains("prior to Schema"), "{error}");
     }
 
     #[tokio::test]

@@ -4,3 +4,4 @@ pub(crate) mod schema_rules;
 pub(crate) mod sequence;
 pub(crate) mod session;
 pub(crate) mod topic;
+pub(crate) mod values;

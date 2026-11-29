@@ -42,14 +42,8 @@ impl TopicHandler {
     pub(crate) async fn open(connection: &Connection, sequence: &str, name: &str) -> Result<Self> {
         let sequence = sequence_name(sequence)?;
         let locator = format!("{sequence}{}", topic_name(name));
-        Self::fetch(
-            connection,
-            connection.scope().child(),
-            sequence,
-            &locator,
-            None,
-        )
-        .await
+        let endpoint = topic_endpoint(connection, &locator, None).await?;
+        Self::from_endpoint(connection, connection.scope().child(), sequence, &endpoint)
     }
 
     pub(crate) fn from_endpoint(
@@ -79,17 +73,6 @@ impl TopicHandler {
             info: read_info(data_info.total_row_count, data_info.interval),
             ticket: ticket(endpoint, &data_info).filter(|_| meta.completed_at_ns.is_some()),
         })
-    }
-
-    async fn fetch(
-        connection: &Connection,
-        scope: Scope,
-        sequence: &str,
-        locator: &str,
-        range: Option<proto::time::TimestampRange>,
-    ) -> Result<Self> {
-        let endpoint = topic_endpoint(connection, locator, range).await?;
-        Self::from_endpoint(connection, scope, sequence, &endpoint)
     }
 
     pub fn sequence_name(&self) -> &str {
@@ -172,9 +155,8 @@ impl TopicHandler {
         let schema = self
             .scope
             .token()
-            .run_until_closed(self.connection.get_schema(descriptor))
+            .run(self.connection.get_schema(descriptor), "topic handler")
             .await
-            .unwrap_or_else(|| Err(closed()))
             .map_err(|e| e.or_not_found(|| format!("topic '{locator}' not found")))?;
         let fields = payload_fields(schema.fields());
         if !fields.is_empty() {
@@ -200,10 +182,7 @@ impl TopicHandler {
         range.check()?;
         let range = range.to_proto();
         let token = self.scope.token();
-        let (ticket, info) = token
-            .run_until_closed(self.resolve(range))
-            .await
-            .unwrap_or_else(|| Err(closed()))?;
+        let (ticket, info) = token.run(self.resolve(range), "topic handler").await?;
         Ok(ReadPlan {
             token,
             ticket,
@@ -243,9 +222,11 @@ impl TopicHandler {
             return Ok(TopicBatchStreamer::empty(token));
         };
         let opened = token
-            .run_until_closed(BatchReader::open(reader, ticket, token.clone()))
+            .run(
+                BatchReader::open(reader, ticket, token.clone()),
+                "topic handler",
+            )
             .await
-            .unwrap_or_else(|| Err(closed()))
             .map_err(|e| e.or_not_found(|| format!("topic '{}' not found", self.locator())))?;
         Ok(TopicBatchStreamer::single(opened, info, token))
     }
@@ -406,10 +387,6 @@ fn payload_fields(fields: &Fields) -> Fields {
         .collect()
 }
 
-fn closed() -> Error {
-    Error::new(ErrorKind::Closed, "stream closed")
-}
-
 fn protocol(locator: &str, problem: &str) -> Error {
     Error::new(ErrorKind::Protocol, format!("topic '{locator}': {problem}"))
 }
@@ -557,5 +534,37 @@ mod tests {
         connection.close();
         let error = topic.ontology_schema().await.unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Closed);
+    }
+
+    #[tokio::test]
+    async fn close_names_handler() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _server = tokio::spawn(async move {
+            let _socket = listener.accept().await;
+            std::future::pending::<()>().await
+        });
+        let connection = Connection::offline_at(1 << 20, port);
+        let topic = TopicHandler::offline(
+            &connection,
+            connection.scope().child(),
+            "seq",
+            "/imu",
+            "IMU",
+        );
+        let close = async {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            topic.close();
+        };
+        let schema = topic.ontology_schema();
+        let plan = topic.read_plan(TimestampRange::new(Some(Timestamp::from_ns(1)), None));
+        let (schema, plan, ()) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            futures::future::join3(schema, plan, close),
+        )
+        .await
+        .unwrap();
+        assert_eq!(schema.unwrap_err().to_string(), "topic handler closed");
+        assert_eq!(plan.err().unwrap().to_string(), "topic handler closed");
     }
 }

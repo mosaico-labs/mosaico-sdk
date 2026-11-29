@@ -3,12 +3,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
 
 use crate::error::{Error, Result};
 use crate::ontology::TIMESTAMP_COLUMN;
 use crate::ontology::{Encode, RecordBuilder};
+use crate::write::batch_writer::plain_schema;
 use crate::write::topic::FlushPolicy;
+use crate::write::values::{RowColumns, RowValue};
 
 const CHUNK_BYTES: usize = 1 << 20;
 const TIMESTAMP_BYTES: usize = 8;
@@ -136,6 +138,99 @@ impl<T: Encode> Rows for RowBuffer<T> {
             since,
             urgent,
         }))
+    }
+}
+
+pub(super) struct ValueRows {
+    schema: SchemaRef,
+    at: usize,
+    columns: RowColumns,
+    timestamps: Vec<i64>,
+    fill: Fill,
+}
+
+impl ValueRows {
+    pub(super) fn new(schema: SchemaRef) -> Result<Self> {
+        let at = schema
+            .fields()
+            .iter()
+            .position(|f| f.name() == TIMESTAMP_COLUMN && *f.data_type() == DataType::Int64)
+            .ok_or_else(|| {
+                Error::schema(format!(
+                    "topic schema has no '{TIMESTAMP_COLUMN}' Int64 column"
+                ))
+            })?;
+        let payload: Fields = schema
+            .fields()
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != at)
+            .map(|(_, f)| f.clone())
+            .collect();
+        Ok(Self {
+            columns: RowColumns::new(&payload)?,
+            schema,
+            at,
+            timestamps: Vec::new(),
+            fill: Fill::default(),
+        })
+    }
+
+    pub(super) fn schema(&self) -> &SchemaRef {
+        &self.schema
+    }
+
+    pub(super) fn check(&self, values: &[RowValue]) -> Result<usize> {
+        self.columns.check(values)
+    }
+
+    pub(super) fn append(&mut self, timestamp_ns: i64, values: &[RowValue], size: usize) {
+        self.timestamps.push(timestamp_ns);
+        self.columns.append(values);
+        self.fill.add(1, size + TIMESTAMP_BYTES);
+    }
+}
+
+impl Rows for ValueRows {
+    fn as_any(&mut self) -> &mut dyn Any {
+        self
+    }
+
+    fn ready(&self, policy: &FlushPolicy, target: usize) -> Ready {
+        self.fill.ready(policy, target)
+    }
+
+    fn take(&mut self, urgent: bool) -> Result<Option<Chunk>> {
+        if self.timestamps.is_empty() {
+            return Ok(None);
+        }
+        let since = self.fill.reset();
+        let timestamps: ArrayRef = Arc::new(Int64Array::from(std::mem::take(&mut self.timestamps)));
+        let mut columns = self
+            .columns
+            .finish()
+            .map_err(|e| Error::schema("cannot build the pushed records").with_source(e))?;
+        columns.insert(self.at, timestamps);
+        let batch = RecordBatch::try_new(self.schema.clone(), columns)
+            .map_err(|e| Error::schema("cannot build the pushed records").with_source(e))?;
+        Ok(Some(Chunk {
+            batch,
+            since,
+            urgent,
+        }))
+    }
+}
+
+#[doc(hidden)]
+pub fn encode_rows(schema: SchemaRef, rows: &[(i64, Vec<RowValue>)]) -> Result<RecordBatch> {
+    let mut buffer = ValueRows::new(plain_schema(&schema))?;
+    for (timestamp_ns, values) in rows {
+        let size = buffer.check(values)?;
+        buffer.append(*timestamp_ns, values, size);
+    }
+    match buffer.take(false)? {
+        Some(chunk) => Ok(chunk.batch),
+        None => Ok(RecordBatch::new_empty(buffer.schema.clone())),
     }
 }
 

@@ -3,6 +3,7 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ActionKind {
     Info,
+    Query,
     SequenceCreate,
     SequenceDelete,
     SequenceNotificationCreate,
@@ -13,6 +14,8 @@ pub(crate) enum ActionKind {
     SessionFinalize,
     TopicCreate,
     TopicDelete,
+    TopicFilterClusterize,
+    TopicFilterIntersect,
     TopicNotificationCreate,
     TopicNotificationList,
     TopicNotificationPurge,
@@ -22,6 +25,7 @@ impl ActionKind {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Info => "info",
+            Self::Query => "query",
             Self::SequenceCreate => "sequence_create",
             Self::SequenceDelete => "sequence_delete",
             Self::SequenceNotificationCreate => "sequence_notification_create",
@@ -32,6 +36,8 @@ impl ActionKind {
             Self::SessionFinalize => "session_finalize",
             Self::TopicCreate => "topic_create",
             Self::TopicDelete => "topic_delete",
+            Self::TopicFilterClusterize => "topic_filter_clusterize",
+            Self::TopicFilterIntersect => "topic_filter_intersect",
             Self::TopicNotificationCreate => "topic_notification_create",
             Self::TopicNotificationList => "topic_notification_list",
             Self::TopicNotificationPurge => "topic_notification_purge",
