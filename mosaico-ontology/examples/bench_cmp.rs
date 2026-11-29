@@ -15,8 +15,8 @@ use mosaico_core::{
     TimestampRange, TopicHandler, TopicLevelErrorPolicy,
 };
 use mosaico_ontology::{
-    CompressedImage, Image, Imu, Pixels, decode_png, decode_png_batch, decode_png_batches,
-    encode_png_column,
+    BatteryState, CameraInfo, CompressedImage, FrameTransform, Image, Imu, MotionState, Pixels,
+    RobotJoint, StringData, decode_png, decode_png_batch, decode_png_batches, encode_png_column,
 };
 
 const MULTI: [(&str, usize, &str); 4] = [
@@ -34,6 +34,12 @@ fn kind(name: &str) -> Result<(&'static str, &'static str, Format), Box<dyn Erro
         }
         "jpeg_720p" => ("CompressedImage", "/camera/image_compressed", Format::Image),
         "blob_mixed" => ("CompressedImage", "/blob", Format::Image),
+        "camera_info" => ("CameraInfo", "/camera_info", Format::Default),
+        "frame_transform" => ("FrameTransform", "/tf", Format::Default),
+        "robot_joint" => ("RobotJoint", "/joint_states", Format::Default),
+        "motion_state" => ("MotionState", "/odom", Format::Default),
+        "battery_state" => ("BatteryState", "/battery", Format::Default),
+        "string" => ("String", "/log", Format::Default),
         other => return Err(format!("unknown kind {other}").into()),
     })
 }
@@ -403,6 +409,59 @@ async fn read(
             ("rows" | "windows", "jpeg_720p" | "blob_mixed") => {
                 rows::<CompressedImage>(&handler, range, |v| Ok(v.data()?.len() as f64)).await?
             }
+            ("rows", "camera_info") => {
+                rows::<CameraInfo>(&handler, range, |v| Ok(f64::from(v.width()?))).await?
+            }
+            ("objects", "camera_info") => {
+                rows::<CameraInfo>(&handler, range, |v| Ok(f64::from(v.to_model()?.width))).await?
+            }
+            ("rows", "frame_transform") => {
+                rows::<FrameTransform>(&handler, range, |v| match v.transforms()?.next() {
+                    Some(t) => t.translation()?.x(),
+                    None => Ok(0.0),
+                })
+                .await?
+            }
+            ("objects", "frame_transform") => {
+                rows::<FrameTransform>(&handler, range, |v| {
+                    Ok(v.to_model()?
+                        .transforms
+                        .first()
+                        .map_or(0.0, |t| t.translation.x))
+                })
+                .await?
+            }
+            ("rows", "robot_joint") => {
+                rows::<RobotJoint>(&handler, range, |v| {
+                    Ok(v.positions()?.first().copied().unwrap_or(0.0))
+                })
+                .await?
+            }
+            ("objects", "robot_joint") => {
+                rows::<RobotJoint>(&handler, range, |v| {
+                    Ok(v.to_model()?.positions.first().copied().unwrap_or(0.0))
+                })
+                .await?
+            }
+            ("rows", "motion_state") => {
+                rows::<MotionState>(&handler, range, |v| v.pose()?.position()?.x()).await?
+            }
+            ("objects", "motion_state") => {
+                rows::<MotionState>(&handler, range, |v| Ok(v.to_model()?.pose.position.x)).await?
+            }
+            ("rows", "battery_state") => {
+                rows::<BatteryState>(&handler, range, |v| Ok(f64::from(v.voltage()?))).await?
+            }
+            ("objects", "battery_state") => {
+                rows::<BatteryState>(&handler, range, |v| Ok(f64::from(v.to_model()?.voltage)))
+                    .await?
+            }
+            ("rows", "string") => {
+                rows::<StringData>(&handler, range, |v| Ok(v.data()?.len() as f64)).await?
+            }
+            ("objects", "string") => {
+                rows::<StringData>(&handler, range, |v| Ok(v.to_model()?.data.len() as f64)).await?
+            }
             ("rows" | "windows", _) => {
                 rows::<Image>(&handler, range, |v| Ok(v.data()?.len() as f64)).await?
             }
@@ -441,6 +500,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "write" if arg(4) == "push" => match kind(arg(1))?.0 {
             "IMU" => write_push::<Imu>(arg(1), arg(2).parse()?).await?,
             "Image" => write_push::<Image>(arg(1), arg(2).parse()?).await?,
+            "CameraInfo" => write_push::<CameraInfo>(arg(1), arg(2).parse()?).await?,
+            "FrameTransform" => write_push::<FrameTransform>(arg(1), arg(2).parse()?).await?,
+            "RobotJoint" => write_push::<RobotJoint>(arg(1), arg(2).parse()?).await?,
+            "MotionState" => write_push::<MotionState>(arg(1), arg(2).parse()?).await?,
+            "BatteryState" => write_push::<BatteryState>(arg(1), arg(2).parse()?).await?,
+            "String" => write_push::<StringData>(arg(1), arg(2).parse()?).await?,
             _ => write_push::<CompressedImage>(arg(1), arg(2).parse()?).await?,
         },
         "write" => write(arg(1), arg(2).parse()?, arg(3), arg(4) == "png").await?,

@@ -9,7 +9,7 @@ use crate::data::geometry::{
     Vector3dColumns, Vector3dView,
 };
 use crate::data::header::{
-    Header, HeaderColumns, HeaderView, OptionalHeader, header_field, header_size,
+    Header, HeaderColumns, HeaderView, OptionalHeader, check_header, header_field, header_size,
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -137,5 +137,12 @@ impl Encode for Imu {
             + self.acceleration.size()
             + self.angular_velocity.size()
             + self.orientation.as_ref().map_or(0, Quaternion::size)
+    }
+
+    fn check(&self) -> Result<()> {
+        check_header(&self.header)?;
+        self.acceleration.check()?;
+        self.angular_velocity.check()?;
+        self.orientation.as_ref().map_or(Ok(()), Quaternion::check)
     }
 }

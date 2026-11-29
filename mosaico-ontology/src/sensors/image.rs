@@ -12,7 +12,7 @@ use crate::arrow::columns::{
     OptionalBool, OptionalStruct, Required, RequiredBinary, RequiredString,
 };
 use crate::data::header::{
-    Header, HeaderColumns, HeaderView, OptionalHeader, header_field, header_size,
+    Header, HeaderColumns, HeaderView, OptionalHeader, check_header, header_field, header_size,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -302,6 +302,10 @@ impl Encode for Image {
             + self.encoding.len()
             + IMAGE_FIXED_BYTES
     }
+
+    fn check(&self) -> Result<()> {
+        check_header(&self.header)
+    }
 }
 
 #[derive(Default)]
@@ -341,6 +345,10 @@ impl Encode for CompressedImage {
 
     fn size(&self) -> usize {
         header_size(&self.header) + self.data.len() + self.format.as_str().len() + 8
+    }
+
+    fn check(&self) -> Result<()> {
+        check_header(&self.header)
     }
 }
 

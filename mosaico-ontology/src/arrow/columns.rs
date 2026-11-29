@@ -1,8 +1,10 @@
 use arrow_array::cast::AsArray;
 use arrow_array::types::{ArrowPrimitiveType, Float64Type};
+use std::ops::Range;
+
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Float64Array, GenericListArray,
-    PrimitiveArray, StringArray, StringViewArray, StructArray,
+    Array, ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, FixedSizeListArray,
+    GenericListArray, PrimitiveArray, StringArray, StringViewArray, StructArray,
 };
 use arrow_buffer::NullBuffer;
 use mosaico_core::{Error, Result};
@@ -192,47 +194,222 @@ impl OptionalBool {
     }
 }
 
-pub(crate) struct OptionalF64List {
-    list: Option<(GenericListArray<i32>, Float64Array)>,
+fn no_null_items(nulls: Option<&NullBuffer>, start: usize, end: usize, path: &str) -> Result<()> {
+    if nulls.is_some_and(|n| n.slice(start, end - start).null_count() > 0) {
+        return Err(Error::schema(format!("null item in field {path}")));
+    }
+    Ok(())
+}
+
+fn offsets(list: &GenericListArray<i32>, row: usize) -> Range<usize> {
+    let offsets = list.value_offsets();
+    offsets[row] as usize..offsets[row + 1] as usize
+}
+
+struct PrimitiveList<T: ArrowPrimitiveType> {
+    list: GenericListArray<i32>,
+    values: PrimitiveArray<T>,
+}
+
+impl<T: ArrowPrimitiveType> PrimitiveList<T> {
+    fn new(column: &ArrayRef, path: &str) -> Result<Self> {
+        let list = column
+            .as_list_opt::<i32>()
+            .ok_or_else(|| wrong_type(path))?;
+        let values = list
+            .values()
+            .as_primitive_opt::<T>()
+            .ok_or_else(|| wrong_type(path))?;
+        Ok(Self {
+            list: list.clone(),
+            values: values.clone(),
+        })
+    }
+
+    fn get(&self, row: usize, path: &str) -> Result<Option<&[T::Native]>> {
+        if self.list.is_null(row) {
+            return Ok(None);
+        }
+        let range = offsets(&self.list, row);
+        no_null_items(self.values.nulls(), range.start, range.end, path)?;
+        Ok(Some(&self.values.values()[range]))
+    }
+}
+
+pub(crate) struct OptionalList<T: ArrowPrimitiveType> {
+    list: Option<PrimitiveList<T>>,
     path: String,
 }
 
-impl OptionalF64List {
+impl<T: ArrowPrimitiveType> OptionalList<T> {
     pub(crate) fn new(parent: &StructArray, path: &str, name: &str) -> Result<Self> {
         let path = child_path(path, name);
         let list = match parent.column_by_name(name) {
             None => None,
-            Some(column) => {
-                let list = column
-                    .as_list_opt::<i32>()
-                    .ok_or_else(|| wrong_type(&path))?;
-                let values = list
-                    .values()
-                    .as_primitive_opt::<Float64Type>()
-                    .ok_or_else(|| wrong_type(&path))?;
-                Some((list.clone(), values.clone()))
-            }
+            Some(column) => Some(PrimitiveList::new(column, &path)?),
         };
         Ok(Self { list, path })
     }
 
-    pub(crate) fn get(&self, row: usize) -> Result<Option<&[f64]>> {
-        let Some((list, values)) = self.list.as_ref() else {
-            return Ok(None);
-        };
-        if list.is_null(row) {
-            return Ok(None);
+    pub(crate) fn get(&self, row: usize) -> Result<Option<&[T::Native]>> {
+        match &self.list {
+            None => Ok(None),
+            Some(list) => list.get(row, &self.path),
         }
-        let offsets = list.value_offsets();
-        let start = offsets[row] as usize;
-        let end = offsets[row + 1] as usize;
-        if values
-            .nulls()
-            .is_some_and(|n| n.slice(start, end - start).null_count() > 0)
-        {
-            return Err(Error::schema(format!("null item in field {}", self.path)));
+    }
+}
+
+pub(crate) type OptionalF64List = OptionalList<Float64Type>;
+
+pub(crate) struct RequiredList<T: ArrowPrimitiveType> {
+    list: PrimitiveList<T>,
+    path: String,
+}
+
+impl<T: ArrowPrimitiveType> RequiredList<T> {
+    pub(crate) fn new(parent: &StructArray, path: &str, name: &str) -> Result<Self> {
+        let path = child_path(path, name);
+        let list = PrimitiveList::new(required_column(parent, name, &path)?, &path)?;
+        Ok(Self { list, path })
+    }
+
+    pub(crate) fn get(&self, row: usize) -> Result<&[T::Native]> {
+        self.list
+            .get(row, &self.path)?
+            .ok_or_else(|| null_in(&self.path))
+    }
+}
+
+pub(crate) struct RequiredFixedList<T: ArrowPrimitiveType, const N: usize> {
+    list: FixedSizeListArray,
+    values: PrimitiveArray<T>,
+    path: String,
+}
+
+impl<T: ArrowPrimitiveType, const N: usize> RequiredFixedList<T, N> {
+    pub(crate) fn new(parent: &StructArray, path: &str, name: &str) -> Result<Self> {
+        let path = child_path(path, name);
+        let list = required_column(parent, name, &path)?
+            .as_fixed_size_list_opt()
+            .filter(|list| list.value_length() as usize == N)
+            .ok_or_else(|| wrong_type(&path))?;
+        let values = list
+            .values()
+            .as_primitive_opt::<T>()
+            .ok_or_else(|| wrong_type(&path))?;
+        Ok(Self {
+            list: list.clone(),
+            values: values.clone(),
+            path,
+        })
+    }
+
+    pub(crate) fn get(&self, row: usize) -> Result<&[T::Native; N]> {
+        if self.list.is_null(row) {
+            return Err(null_in(&self.path));
         }
-        Ok(Some(&values.values()[start..end]))
+        let start = self.list.value_offset(row) as usize;
+        no_null_items(self.values.nulls(), start, start + N, &self.path)?;
+        self.values.values()[start..start + N]
+            .try_into()
+            .map_err(|_| wrong_type(&self.path))
+    }
+}
+
+pub(crate) struct RequiredStringList {
+    list: GenericListArray<i32>,
+    values: Strings,
+    path: String,
+}
+
+impl RequiredStringList {
+    pub(crate) fn new(parent: &StructArray, path: &str, name: &str) -> Result<Self> {
+        let path = child_path(path, name);
+        let list = required_column(parent, name, &path)?
+            .as_list_opt::<i32>()
+            .ok_or_else(|| wrong_type(&path))?;
+        let values = Strings::new(list.values(), &path)?;
+        Ok(Self {
+            list: list.clone(),
+            values,
+            path,
+        })
+    }
+
+    pub(crate) fn get(&self, row: usize) -> Result<Vec<&str>> {
+        if self.list.is_null(row) {
+            return Err(null_in(&self.path));
+        }
+        offsets(&self.list, row)
+            .map(|i| {
+                self.values
+                    .get(i)
+                    .ok_or_else(|| Error::schema(format!("null item in field {}", self.path)))
+            })
+            .collect()
+    }
+}
+
+pub(crate) struct RequiredBool {
+    array: BooleanArray,
+    path: String,
+}
+
+impl RequiredBool {
+    pub(crate) fn new(parent: &StructArray, path: &str, name: &str) -> Result<Self> {
+        let path = child_path(path, name);
+        let array = required_column(parent, name, &path)?
+            .as_boolean_opt()
+            .ok_or_else(|| wrong_type(&path))?
+            .clone();
+        Ok(Self { array, path })
+    }
+
+    pub(crate) fn get(&self, row: usize) -> Result<bool> {
+        if self.array.is_null(row) {
+            return Err(null_in(&self.path));
+        }
+        Ok(self.array.value(row))
+    }
+}
+
+pub(crate) struct RequiredStructList<C> {
+    list: GenericListArray<i32>,
+    items: Option<NullBuffer>,
+    columns: C,
+    path: String,
+}
+
+impl<C> RequiredStructList<C> {
+    pub(crate) fn new(
+        parent: &StructArray,
+        path: &str,
+        name: &str,
+        columns: impl FnOnce(&StructArray, &str) -> Result<C>,
+    ) -> Result<Self> {
+        let path = child_path(path, name);
+        let list = required_column(parent, name, &path)?
+            .as_list_opt::<i32>()
+            .ok_or_else(|| wrong_type(&path))?;
+        let items = list
+            .values()
+            .as_struct_opt()
+            .ok_or_else(|| wrong_type(&path))?;
+        Ok(Self {
+            items: items.nulls().cloned(),
+            columns: columns(items, &path)?,
+            list: list.clone(),
+            path,
+        })
+    }
+
+    pub(crate) fn get(&self, row: usize) -> Result<(&C, Range<usize>)> {
+        if self.list.is_null(row) {
+            return Err(null_in(&self.path));
+        }
+        let range = offsets(&self.list, row);
+        no_null_items(self.items.as_ref(), range.start, range.end, &self.path)?;
+        Ok((&self.columns, range))
     }
 }
 
@@ -303,7 +480,7 @@ impl<C> OptionalStruct<C> {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::{Int64Array, ListArray};
+    use arrow_array::{Float64Array, Int64Array, ListArray};
     use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_schema::{DataType, Field};
     use mosaico_core::ErrorKind;

@@ -70,6 +70,10 @@ impl Header {
     pub(crate) fn size(&self) -> usize {
         16 + self.frame_id.as_ref().map_or(0, String::len)
     }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        self.timestamp.as_ref().map_or(Ok(()), Time::check)
+    }
 }
 
 #[derive(Default)]
@@ -114,4 +118,8 @@ pub(crate) fn header_field() -> Field {
 
 pub(crate) fn header_size(header: &Option<Header>) -> usize {
     header.as_ref().map_or(0, Header::size)
+}
+
+pub(crate) fn check_header(header: &Option<Header>) -> Result<()> {
+    header.as_ref().map_or(Ok(()), Header::check)
 }

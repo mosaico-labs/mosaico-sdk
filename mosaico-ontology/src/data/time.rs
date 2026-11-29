@@ -4,7 +4,7 @@ use arrow_array::builder::{Int32Builder, UInt32Builder};
 use arrow_array::types::{Int32Type, UInt32Type};
 use arrow_array::{ArrayRef, StructArray};
 use arrow_schema::{DataType, Field, Fields};
-use mosaico_core::Result;
+use mosaico_core::{Error, Result};
 
 use crate::arrow::build::StructBuilder;
 use crate::arrow::columns::Required;
@@ -13,6 +13,18 @@ use crate::arrow::columns::Required;
 pub struct Time {
     pub seconds: i32,
     pub nanoseconds: u32,
+}
+
+impl Time {
+    pub(crate) fn check(&self) -> Result<()> {
+        match self.nanoseconds < 1_000_000_000 {
+            true => Ok(()),
+            false => Err(Error::invalid_argument(format!(
+                "nanoseconds must be in [0, 1e9), got {}",
+                self.nanoseconds
+            ))),
+        }
+    }
 }
 
 pub(crate) struct TimeColumns {

@@ -12,6 +12,7 @@ use rayon::ThreadPool;
 use rayon::prelude::*;
 
 const MAX_COLUMN_BYTES: usize = i32::MAX as usize;
+const MAX_PIXELS: usize = 178_956_970;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Pixels<'a> {
@@ -22,13 +23,18 @@ pub struct Pixels<'a> {
 
 pub fn encode_png(pixels: Pixels<'_>) -> Result<Vec<u8>> {
     let expected = pixels.height as usize * pixels.stride as usize;
-    if expected == 0 || pixels.data.len() != expected {
+    if pixels.data.len() != expected {
         return Err(Error::invalid_argument(format!(
             "image data is {} bytes, expected height {} x stride {}",
             pixels.data.len(),
             pixels.height,
             pixels.stride
         )));
+    }
+    if expected == 0 {
+        return Err(Error::invalid_argument(
+            "an empty image cannot be encoded as PNG".to_owned(),
+        ));
     }
     let mut out = Vec::with_capacity(expected / 2);
     let mut encoder = Encoder::new(&mut out, pixels.stride, pixels.height);
@@ -121,8 +127,12 @@ pub fn encode_png_batch(batch: &RecordBatch) -> Result<RecordBatch> {
     let formats = string_values(column(batch, "format")?)?;
     let heights = int32_values(column(batch, "height")?)?;
     let strides = int32_values(column(batch, "stride")?)?;
+    let empty = |row: usize| {
+        data[row].is_some_and(<[u8]>::is_empty)
+            && (heights[row] == Some(0) || strides[row] == Some(0))
+    };
     let raw: Vec<usize> = (0..rows)
-        .filter(|&row| formats[row] == Some("raw"))
+        .filter(|&row| formats[row] == Some("raw") && !empty(row))
         .collect();
     if raw.is_empty() {
         return Ok(batch.clone());
@@ -158,10 +168,23 @@ pub fn decode_png(data: &[u8]) -> Result<Vec<u8>> {
     let mut reader = png::Decoder::new_with_limits(std::io::Cursor::new(data), limits)
         .read_info()
         .map_err(decode_failed)?;
-    let size = reader
-        .output_buffer_size()
-        .ok_or_else(|| Error::invalid_argument("png image is too large to decode".to_owned()))?;
-    let mut out = vec![0; size];
+    let (width, height) = (reader.info().width, reader.info().height);
+    let pixels = (width as usize).checked_mul(height as usize);
+    let size = match (pixels, reader.output_buffer_size()) {
+        (Some(pixels), Some(size)) if pixels <= MAX_PIXELS && size <= MAX_COLUMN_BYTES => size,
+        _ => {
+            return Err(Error::invalid_argument(format!(
+                "png image of {width}x{height} pixels is too large to decode: the limit is {MAX_PIXELS} pixels and {MAX_COLUMN_BYTES} bytes"
+            )));
+        }
+    };
+    let mut out = Vec::new();
+    out.try_reserve_exact(size).map_err(|_| {
+        Error::invalid_argument(format!(
+            "cannot allocate {size} bytes to decode the png image"
+        ))
+    })?;
+    out.resize(size, 0);
     let info = reader.next_frame(&mut out).map_err(decode_failed)?;
     out.truncate(info.buffer_size());
     Ok(as_pillow(out, &info))
@@ -242,6 +265,8 @@ pub fn decode_png_batches(batches: &[RecordBatch]) -> Result<Vec<RecordBatch>> {
     let mut rows = Vec::new();
     let mut offset = 0;
     for batch in batches {
+        column(batch, "height")?;
+        column(batch, "stride")?;
         let data = binary_values(column(batch, "data")?)?;
         let formats = string_values(column(batch, "format")?)?;
         for (row, format) in formats.iter().enumerate() {
@@ -457,6 +482,54 @@ mod tests {
     }
 
     #[test]
+    fn batch_keeps_empty_images() {
+        let frame = image(4, 6, 1);
+        let data: ArrayRef = Arc::new(BinaryArray::from_iter_values([
+            &[][..],
+            frame.as_slice(),
+            &[][..],
+        ]));
+        let format: ArrayRef = Arc::new(StringArray::from(vec!["raw"; 3]));
+        let height: ArrayRef = Arc::new(arrow_array::Int32Array::from(vec![0, 4, 3]));
+        let stride: ArrayRef = Arc::new(arrow_array::Int32Array::from(vec![0, 6, 0]));
+        let batch = RecordBatch::try_from_iter([
+            ("data", data),
+            ("format", format),
+            ("height", height),
+            ("stride", stride),
+        ])
+        .unwrap();
+        let encoded = encode_png_batch(&batch).unwrap();
+        let format = encoded.column(1).as_string::<i32>();
+        assert_eq!(
+            format.iter().collect::<Vec<_>>(),
+            [Some("raw"), Some("png"), Some("raw")]
+        );
+        let data = encoded.column(0).as_binary::<i32>();
+        assert!(data.value(0).is_empty() && data.value(2).is_empty());
+        assert_eq!(decode(data.value(1)).2, frame);
+    }
+
+    #[test]
+    fn decode_needs_image_columns() {
+        let png = encode_png(Pixels {
+            data: &image(4, 6, 2),
+            height: 4,
+            stride: 6,
+        })
+        .unwrap();
+        let data: ArrayRef = Arc::new(BinaryArray::from_iter_values([png.as_slice()]));
+        let format: ArrayRef = Arc::new(StringArray::from(vec!["png"]));
+        let batch = RecordBatch::try_from_iter([("data", data), ("format", format)]).unwrap();
+        let single = decode_png_batch(&batch).unwrap_err();
+        let many = decode_png_batches(std::slice::from_ref(&batch)).unwrap_err();
+        for error in [single, many] {
+            assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+            assert!(error.to_string().contains("height"), "{error}");
+        }
+    }
+
+    #[test]
     fn decode_roundtrip() {
         let data = image(48, 192, 3);
         let encoded = encode_png(Pixels {
@@ -536,6 +609,56 @@ mod tests {
         assert_eq!(decode_png(&gray_alpha16).unwrap(), [9, 9, 9, 7]);
         let gray16 = encoded(ColorType::Grayscale, BitDepth::Sixteen, 1, &[1, 2]);
         assert_eq!(decode_png(&gray16).unwrap(), 0x0102u16.to_ne_bytes());
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    fn header_only(width: u32, height: u32, depth: u8, color: u8) -> Vec<u8> {
+        let mut out = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut chunk = |kind: &[u8], body: &[u8]| {
+            out.extend((body.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend(kind);
+            out.extend(body);
+            let crc = crc32(&out[start..]);
+            out.extend(crc.to_be_bytes());
+        };
+        let mut header = Vec::new();
+        header.extend(width.to_be_bytes());
+        header.extend(height.to_be_bytes());
+        header.extend([depth, color, 0, 0, 0]);
+        chunk(b"IHDR", &header);
+        chunk(b"IDAT", &[0x78, 0x9c, 0x63, 0, 0, 0, 1, 0, 1]);
+        chunk(b"IEND", &[]);
+        out
+    }
+
+    #[test]
+    fn rejects_huge_images() {
+        let sizes = [
+            (1 << 20, i32::MAX as u32, 16, 6),
+            (65536, 65536, 8, 6),
+            (65536, 65536, 1, 0),
+            (20000, 20000, 8, 0),
+        ];
+        for (width, height, depth, color) in sizes {
+            let e = decode_png(&header_only(width, height, depth, color)).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::InvalidArgument);
+            assert!(e.to_string().contains("too large"), "{e}");
+        }
     }
 
     #[test]

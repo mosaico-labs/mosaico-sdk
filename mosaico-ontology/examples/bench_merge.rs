@@ -4,7 +4,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use mosaico_core::{ConnectOptions, MosaicoClient, RowRef, SequenceHandler, TimestampRange};
-use mosaico_ontology::{CompressedImage, Image, Imu};
+use mosaico_ontology::{
+    BatteryState, CameraInfo, CompressedImage, FrameTransform, Image, Imu, MotionState, RobotJoint,
+    StringData,
+};
 
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -106,6 +109,49 @@ fn touch(row: &RowRef<'_>, heavy: bool) -> mosaico_core::Result<f64> {
         };
     }
     if let Some(v) = row.view::<CompressedImage>()? {
+        return match heavy {
+            true => Ok(v.to_model()?.data.len() as f64),
+            false => Ok(v.data()?.len() as f64),
+        };
+    }
+    if let Some(v) = row.view::<CameraInfo>()? {
+        return match heavy {
+            true => Ok(f64::from(v.to_model()?.width)),
+            false => Ok(f64::from(v.width()?)),
+        };
+    }
+    if let Some(v) = row.view::<FrameTransform>()? {
+        return match heavy {
+            true => Ok(v
+                .to_model()?
+                .transforms
+                .first()
+                .map_or(0.0, |t| t.translation.x)),
+            false => match v.transforms()?.next() {
+                Some(t) => t.translation()?.x(),
+                None => Ok(0.0),
+            },
+        };
+    }
+    if let Some(v) = row.view::<RobotJoint>()? {
+        return match heavy {
+            true => Ok(v.to_model()?.positions.first().copied().unwrap_or(0.0)),
+            false => Ok(v.positions()?.first().copied().unwrap_or(0.0)),
+        };
+    }
+    if let Some(v) = row.view::<MotionState>()? {
+        return match heavy {
+            true => Ok(v.to_model()?.pose.position.x),
+            false => v.pose()?.position()?.x(),
+        };
+    }
+    if let Some(v) = row.view::<BatteryState>()? {
+        return match heavy {
+            true => Ok(f64::from(v.to_model()?.voltage)),
+            false => Ok(f64::from(v.voltage()?)),
+        };
+    }
+    if let Some(v) = row.view::<StringData>()? {
         return match heavy {
             true => Ok(v.to_model()?.data.len() as f64),
             false => Ok(v.data()?.len() as f64),
