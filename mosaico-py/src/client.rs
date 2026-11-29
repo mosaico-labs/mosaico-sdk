@@ -6,6 +6,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
 use crate::errors::{invalid, parse_seconds, sequence_error, to_py};
+use crate::query::{self, CatalogEntry, DataEntry, ResponseTopic};
 use crate::read::{SequenceHandler, TopicHandler};
 use crate::runtime::{ProcessBound, run, wait};
 use crate::write::{SequenceWriter, user_metadata};
@@ -195,6 +196,33 @@ impl Client {
     fn topic_exists(&self, py: Python<'_>, sequence: &str, topic: &str) -> PyResult<bool> {
         let client = self.0.get()?;
         run(py, client.topic_exists(sequence, topic))
+    }
+
+    #[pyo3(signature = (sequence, topic, ontology, timeout = None))]
+    fn query(
+        &self,
+        py: Python<'_>,
+        sequence: Option<Vec<CatalogEntry<'_>>>,
+        topic: Option<Vec<CatalogEntry<'_>>>,
+        ontology: Option<Vec<DataEntry<'_>>>,
+        timeout: Option<f64>,
+    ) -> PyResult<Vec<(String, Vec<ResponseTopic>)>> {
+        let client = self.0.get()?;
+        let query = query::build(sequence, topic, ontology)?;
+        let limit = query::deadline(timeout)?;
+        let response = query::within(py, || "query".to_owned(), limit, client.query(&query))?;
+        Ok(response
+            .iter()
+            .map(|item| {
+                let topics = item
+                    .topics()
+                    .iter()
+                    .cloned()
+                    .map(ResponseTopic::new)
+                    .collect();
+                (item.sequence_name().to_owned(), topics)
+            })
+            .collect())
     }
 
     fn list_sequence_notifications(

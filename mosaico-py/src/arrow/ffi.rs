@@ -4,6 +4,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
 use std::ptr;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use arrow_array::ffi::{FFI_ArrowArray, from_ffi_and_data_type};
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
@@ -11,7 +12,6 @@ use arrow_array::{Array, RecordBatch, RecordBatchReader, StructArray, make_array
 use arrow_data::ArrayData;
 use arrow_schema::ffi::FFI_ArrowSchema;
 use arrow_schema::{ArrowError, DataType, Schema, SchemaRef, UnionMode};
-use pyo3::exceptions::PyKeyboardInterrupt;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods, PyTuple};
 
@@ -343,6 +343,7 @@ pub(crate) struct BlockingReader {
     schema: SchemaRef,
     streamer: ProcessBound<mosaico_core::TopicBatchStreamer>,
     pending: Option<RecordBatch>,
+    checked: Instant,
 }
 
 impl BlockingReader {
@@ -355,6 +356,7 @@ impl BlockingReader {
             schema,
             streamer: ProcessBound::new(streamer),
             pending,
+            checked: Instant::now(),
         }
     }
 }
@@ -370,7 +372,8 @@ impl Iterator for BlockingReader {
             Ok(streamer) => streamer,
             Err(message) => return Some(Err(external(message))),
         };
-        catch_unwind(AssertUnwindSafe(|| next_blocking(streamer)))
+        let checked = &mut self.checked;
+        catch_unwind(AssertUnwindSafe(|| next_blocking(streamer, checked)))
             .unwrap_or_else(|_| Some(Err(external("internal error while reading the stream"))))
     }
 }
@@ -383,6 +386,7 @@ impl RecordBatchReader for BlockingReader {
 
 fn next_blocking(
     streamer: &mut mosaico_core::TopicBatchStreamer,
+    checked: &mut Instant,
 ) -> Option<Result<RecordBatch, ArrowError>> {
     let runtime = match runtime() {
         Ok(runtime) => runtime,
@@ -390,16 +394,20 @@ fn next_blocking(
     };
     let mut next = pin!(streamer.next_batch());
     loop {
+        let wait = SIGNAL_CHECK_INTERVAL.saturating_sub(checked.elapsed());
         let polled = block_on(runtime, async {
-            tokio::time::timeout(SIGNAL_CHECK_INTERVAL, next.as_mut()).await
+            tokio::time::timeout(wait, next.as_mut()).await
         });
+        if checked.elapsed() >= SIGNAL_CHECK_INTERVAL {
+            *checked = Instant::now();
+            if let Some(message) = interrupted() {
+                return Some(Err(external(message)));
+            }
+        }
         if let Ok(result) = polled {
             return result
                 .map_err(|e| ArrowError::ExternalError(Box::new(e)))
                 .transpose();
-        }
-        if let Some(message) = interrupted() {
-            return Some(Err(external(message)));
         }
     }
 }
@@ -415,11 +423,7 @@ fn interrupted() -> Option<String> {
             .name()
             .map(|name| name.to_string())
             .unwrap_or_default();
-        if error.is_instance_of::<PyKeyboardInterrupt>(py) {
-            unsafe { pyo3::ffi::PyErr_SetInterrupt() };
-        } else {
-            raise_later(error);
-        }
+        raise_later(error);
         Some(format!("interrupted by {name}"))
     })
 }

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import datetime
 import logging
 import operator
 import os
@@ -15,11 +14,13 @@ from mosaicolabs import (
     Serializable,
     SessionLevelErrorPolicy,
 )
-from mosaicolabs.comm.notifications import Notification, NotificationType
+from mosaicolabs.comm.notifications import Notification, NotificationType, _parse_datetime_str
+from mosaicolabs.query import builders as _sdk
 from mosaicolabs.platform.server_config import SemVerItem, ServerConfig, ServerInfo
 
 from . import _core
 from ._errors import InvalidArgumentError
+from ._query import Query, QueryPart, QueryResponse, run_query
 from ._reader import SequenceHandler, TopicHandler, open_topic
 from ._writer import SequenceUpdater, SequenceWriter
 
@@ -72,12 +73,6 @@ def _page_limit(label: str, value: Any) -> int:
     return limit
 
 
-def _datetime(value: str) -> datetime.datetime:
-    if value.endswith(" UTC"):
-        return datetime.datetime.fromisoformat(value.replace(" UTC", "+00:00"))
-    return datetime.datetime.fromisoformat(value).replace(tzinfo=datetime.timezone.utc)
-
-
 def _notifications(items: list[tuple[str, str | None, str, str, str]]) -> list[Notification]:
     return [
         Notification(
@@ -85,7 +80,7 @@ def _notifications(items: list[tuple[str, str | None, str, str, str]]) -> list[N
             topic_name=topic,
             type=NotificationType(kind),
             message=message,
-            created_datetime=_datetime(created),
+            created_datetime=_parse_datetime_str(created),
         )
         for sequence, topic, kind, message, created in items
     ]
@@ -231,6 +226,14 @@ class MosaicoClient:
 
     def clear_topic_notifications(self, sequence_name: str, topic_name: str) -> None:
         self._core.clear_topic_notifications(sequence_name, topic_name)
+
+    def query(
+        self,
+        *queries: QueryPart | Query | _sdk.Query,
+        query: Query | _sdk.Query | None = None,
+        timeout: float | None = None,
+    ) -> QueryResponse:
+        return run_query(self._core, queries, query, timeout)
 
     def close(self) -> None:
         self._core.close()

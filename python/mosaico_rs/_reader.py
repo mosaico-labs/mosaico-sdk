@@ -10,21 +10,12 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, overload
 
 import pandas as pd
 import pyarrow as pa
-from mosaicolabs import SerializationFormat, Serializable, SessionLevelErrorPolicy
+from mosaicolabs import SerializationFormat, Serializable, Session, SessionLevelErrorPolicy, Unmodeled
 
 from . import _core
-from ._errors import InvalidArgumentError, OntologyMismatchError, SchemaError, StreamClosedError
-from ._schema import (
-    SPECS,
-    SPECS_BY_TAG,
-    OntologySpec,
-    check_ontology,
-    conform,
-    fill,
-    is_int64,
-    schema_problem,
-    served_schema,
-)
+from ._errors import InvalidArgumentError, MosaicoError, OntologyMismatchError, SchemaError, StreamClosedError
+from ._generic import class_for, spec_for
+from ._schema import SPECS, OntologySpec, check_ontology, conform, fill, is_int64, schema_problem, served_schema
 from ._views import Usage, columns
 
 if TYPE_CHECKING:
@@ -36,15 +27,6 @@ R = TypeVar("R")
 B = TypeVar("B")
 
 _CONTENDED_NS = 1_000_000
-
-
-@dataclass(frozen=True)
-class SessionInfo:
-    locator: str
-    created_timestamp: int
-    completed_timestamp: int | None
-    topics: list[str]
-    locked: bool
 
 
 def _user_metadata(raw: str | None) -> dict[str, Any]:
@@ -69,8 +51,11 @@ class SequenceHandler:
         return self._core.topics
 
     @property
-    def sessions(self) -> list[SessionInfo]:
-        return [SessionInfo(*s) for s in self._core.sessions]
+    def sessions(self) -> list[Session]:
+        return [
+            Session(locator=locator, created_timestamp=created, locked=locked, completed_timestamp=completed, topics=topics)
+            for locator, created, completed, topics, locked in self._core.sessions
+        ]
 
     @property
     def user_metadata(self) -> dict[str, Any]:
@@ -85,6 +70,14 @@ class SequenceHandler:
     @property
     def created_timestamp(self) -> int:
         return self._core.created_timestamp
+
+    @property
+    def updated_timestamps(self) -> list[int]:
+        return [session.created_timestamp for session in self.sessions]
+
+    @property
+    def total_size_bytes(self) -> int:
+        return self._core.total_size_bytes
 
     @property
     def timestamp_ns_min(self) -> int | None:
@@ -108,32 +101,23 @@ class SequenceHandler:
         start = _bound("start_timestamp_ns", start_timestamp_ns)
         end = _bound("end_timestamp_ns", end_timestamp_ns)
         handlers: list[TopicHandler[Any]] = []
-        missing: list[tuple[str, str]] = []
         for topic in topics or self._core.topics:
             if isinstance(topic, TopicHandler):
-                handler = topic
+                handlers.append(topic)
             elif isinstance(topic, str):
                 core = self._core.topic_handler(topic)
-                spec = SPECS_BY_TAG.get(core.ontology_tag)
-                if spec is None:
-                    missing.append((core.name, core.ontology_tag))
-                    continue
-                handler = TopicHandler(core, spec.ontology)
+                ontology = Serializable._get_class_type(core.ontology_tag)
+                if ontology is None or issubclass(ontology, Unmodeled):
+                    ontology = Unmodeled
+                handlers.append(TopicHandler(core, ontology))
             else:
                 raise InvalidArgumentError(f"topics must hold names or TopicHandler objects, not {topic!r}")
-            if handler._spec is None:
-                missing.append((handler.name, handler.ontology_type.__name__))
-            handlers.append(handler)
-        if missing:
-            raise _no_sequence_views(missing)
         stream = self._core.get_window_streamer([h._core for h in handlers], start, end, True)
         try:
-            readers: list[_TopicReader] = []
-            for handler, holder in zip(handlers, stream.schemas, strict=True):
-                spec = handler._spec
-                assert spec is not None
-                received, schema = handler._schemas(pa.schema(holder))  # pyright: ignore[reportArgumentType]
-                readers.append(_TopicReader(spec, received, schema))
+            readers = [
+                handler._reader(pa.schema(holder))  # pyright: ignore[reportArgumentType]
+                for handler, holder in zip(handlers, stream.schemas, strict=True)
+            ]
         except BaseException:
             stream.close()
             raise
@@ -152,11 +136,19 @@ class SequenceHandler:
 
 
 def open_topic(open_core: Callable[[], _core.TopicHandler], ontology_type: type[T]) -> TopicHandler[T]:
-    tag = check_ontology(ontology_type).__ontology_tag__
+    ontology = check_ontology(ontology_type)
     core = open_core()
-    if core.ontology_tag != tag:
+    tag = core.ontology_tag
+    if ontology is Unmodeled:
+        registered = Serializable._get_class_type(tag)
+        if registered is not None and not issubclass(registered, Unmodeled):
+            raise OntologyMismatchError(
+                f"topic '{core.sequence_name}{core.name}' holds {tag!r} data, which has its own class: "
+                f"pass ontology_type={registered.__name__}"
+            )
+    elif tag != ontology.__ontology_tag__:
         raise OntologyMismatchError(
-            f"topic '{core.sequence_name}{core.name}' holds {core.ontology_tag!r} data, not {tag!r}"
+            f"topic '{core.sequence_name}{core.name}' holds {tag!r} data, not {ontology.__ontology_tag__!r}"
         )
     return TopicHandler(core, ontology_type)
 
@@ -165,7 +157,7 @@ class TopicHandler(Generic[T]):
     def __init__(self, core: _core.TopicHandler, ontology: type[T]) -> None:
         self._core = core
         self._ontology = ontology
-        self._spec = SPECS.get(ontology)
+        self._resolved: type[Serializable] | None = None if ontology is Unmodeled else ontology
 
     def __repr__(self) -> str:
         return f"TopicHandler({self.sequence_name!r}, {self.name!r}, {self._ontology.__name__})"
@@ -187,7 +179,13 @@ class TopicHandler(Generic[T]):
 
     @property
     def ontology_type(self) -> type[T]:
-        return self._ontology
+        resolved = self._resolved
+        if resolved is None:
+            payload = self.ontology_schema
+            if len(payload) == 0:
+                return Unmodeled  # pyright: ignore[reportReturnType]
+            resolved = self._resolved = class_for(self.ontology_tag, payload, self._format())
+        return resolved  # pyright: ignore[reportReturnType]
 
     @functools.cached_property
     def user_metadata(self) -> dict[str, Any]:
@@ -236,20 +234,22 @@ class TopicHandler(Generic[T]):
     def get_data_streamer(
         self, start_timestamp_ns: int | None = None, end_timestamp_ns: int | None = None
     ) -> TopicDataStreamer[T]:
-        spec = self._spec
-        if spec is None:
-            raise _no_views(self._ontology.__name__)
-        stream, received, schema = self._open(start_timestamp_ns, end_timestamp_ns, join=True)
-        return TopicDataStreamer(stream, spec, received, schema)
+        stream = self._stream(start_timestamp_ns, end_timestamp_ns, join=True)
+        try:
+            reader = self._reader(pa.schema(stream.schema))  # pyright: ignore[reportArgumentType]
+        except BaseException:
+            stream.close()
+            raise
+        return TopicDataStreamer(stream, reader.spec, reader.received, reader.schema)
 
     def get_batch_streamer(
         self, start_timestamp_ns: int | None = None, end_timestamp_ns: int | None = None
     ) -> TopicBatchStreamer:
-        stream, received, _ = self._open(start_timestamp_ns, end_timestamp_ns, strict=False)
+        stream, received, _ = self._open(start_timestamp_ns, end_timestamp_ns)
         return TopicBatchStreamer(stream, received)
 
     def to_arrow(self, start_timestamp_ns: int | None = None, end_timestamp_ns: int | None = None) -> pa.Table:
-        stream, received, schema = self._open(start_timestamp_ns, end_timestamp_ns, strict=False)
+        stream, received, schema = self._open(start_timestamp_ns, end_timestamp_ns)
         with TopicBatchStreamer(stream, received) as batches:
             collected = list(batches)
         if not received.equals(schema):
@@ -280,49 +280,51 @@ class TopicHandler(Generic[T]):
     def close(self) -> None:
         self._core.close()
 
-    def _open(
-        self, start: int | None, end: int | None, strict: bool = True, join: bool = False
-    ) -> tuple[_core.BatchStream, pa.Schema, pa.Schema]:
-        stream = self._core.get_batch_streamer(
-            _bound("start_timestamp_ns", start), _bound("end_timestamp_ns", end), join
-        )
+    def _stream(self, start: int | None, end: int | None, join: bool = False) -> _core.BatchStream:
+        return self._core.get_batch_streamer(_bound("start_timestamp_ns", start), _bound("end_timestamp_ns", end), join)
+
+    def _open(self, start: int | None, end: int | None) -> tuple[_core.BatchStream, pa.Schema, pa.Schema]:
+        stream = self._stream(start, end)
         try:
-            received, schema = self._schemas(pa.schema(stream.schema), strict)  # pyright: ignore[reportArgumentType]
+            received, schema = self._batch_schemas(pa.schema(stream.schema))  # pyright: ignore[reportArgumentType]
         except BaseException:
             stream.close()
             raise
         return stream, received, schema
 
-    def _schemas(self, schema: pa.Schema, strict: bool = True) -> tuple[pa.Schema, pa.Schema]:
+    def _batch_schemas(self, schema: pa.Schema) -> tuple[pa.Schema, pa.Schema]:
         if len(schema) == 0:
-            expected = served_schema(self._ontology)
+            expected = served_schema(self._resolved or self._ontology)
             return expected, expected
-        if self._spec is None:
+        spec = SPECS.get(self._ontology)
+        if spec is None or schema_problem(spec, schema) is not None:
             return schema, schema
-        problem = schema_problem(self._spec, schema)
-        if problem is not None and not strict:
-            return schema, schema
-        if problem is not None:
-            raise SchemaError(
-                f"topic '{self.sequence_name}{self.name}' does not match {self._ontology.__name__}: {problem}"
-            )
-        return schema, conform(self._spec.schema, schema)
+        return schema, conform(spec.schema, schema)
 
+    def _reader(self, schema: pa.Schema) -> _TopicReader:
+        if len(schema) == 0:
+            ontology = self._resolved or self._ontology
+            expected = served_schema(ontology)
+            return _TopicReader(spec_for(ontology), expected, expected)
+        spec = SPECS.get(self._ontology)
+        if spec is not None:
+            problem = schema_problem(spec, schema)
+            if problem is not None:
+                raise SchemaError(
+                    f"topic '{self.sequence_name}{self.name}' does not match {self._ontology.__name__}: {problem}"
+                )
+            return _TopicReader(spec, schema, conform(spec.schema, schema))
+        payload = pa.struct([f for f in schema if f.name != "timestamp_ns"])
+        ontology = class_for(self.ontology_tag, payload, self._format())
+        if self._resolved is None:
+            self._resolved = ontology
+        return _TopicReader(spec_for(ontology), schema, schema)
 
-def _no_views(name: str) -> NotImplementedError:
-    supported = ", ".join(o.__name__ for o in SPECS)
-    return NotImplementedError(
-        f"reading {name} as messages is not supported yet, only {supported}: use get_batch_streamer() or to_arrow()"
-    )
-
-
-def _no_sequence_views(missing: list[tuple[str, str]]) -> NotImplementedError:
-    supported = ", ".join(o.__name__ for o in SPECS)
-    listed = ", ".join(f"'{name}' ({tag})" for name, tag in missing)
-    return NotImplementedError(
-        f"topics {listed} cannot be read as messages yet, only {supported}: pass topics= without them, "
-        "or read them with topic_handler(name, ontology_type=...).get_batch_streamer()"
-    )
+    def _format(self) -> SerializationFormat | None:
+        try:
+            return SerializationFormat(self._core.serialization_format)
+        except (MosaicoError, ValueError):
+            return None
 
 
 def _bound(label: str, value: Any) -> int | None:

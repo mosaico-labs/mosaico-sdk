@@ -2,8 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
-use arrow_array::cast::AsArray;
-use arrow_array::{Array, ArrayRef, GenericListArray, Int64Array, OffsetSizeTrait, RecordBatch};
+use arrow_array::{Array, Int64Array, RecordBatch};
 use mosaico_core::{Error, ErrorKind, MergeWindow, Result};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
@@ -53,48 +52,6 @@ impl Source for mosaico_core::SequenceWindowStreamer {
     }
 }
 
-fn slice_bytes(batch: &RecordBatch) -> usize {
-    batch.columns().iter().map(array_bytes).sum()
-}
-
-fn view_bytes(views: &[u128]) -> usize {
-    views
-        .iter()
-        .map(|view| match *view as u32 {
-            len if len > 12 => 16 + len as usize,
-            _ => 16,
-        })
-        .sum()
-}
-
-fn list_bytes<O: OffsetSizeTrait>(list: &GenericListArray<O>) -> usize {
-    let offsets = list.value_offsets();
-    let first = offsets[0].as_usize();
-    let last = offsets[list.len()].as_usize();
-    offsets.len() * O::get_byte_width() + array_bytes(&list.values().slice(first, last - first))
-}
-
-fn array_bytes(array: &ArrayRef) -> usize {
-    let nulls = array.nulls().map_or(0, |n| n.len().div_ceil(8));
-    let values = if let Some(a) = array.as_string_view_opt() {
-        view_bytes(a.views())
-    } else if let Some(a) = array.as_binary_view_opt() {
-        view_bytes(a.views())
-    } else if let Some(a) = array.as_list_opt::<i32>() {
-        list_bytes(a)
-    } else if let Some(a) = array.as_list_opt::<i64>() {
-        list_bytes(a)
-    } else if let Some(a) = array.as_struct_opt() {
-        a.columns().iter().map(array_bytes).sum()
-    } else {
-        return array
-            .to_data()
-            .get_slice_memory_size()
-            .unwrap_or_else(|_| array.get_array_memory_size());
-    };
-    nulls + values
-}
-
 fn joined(error: arrow_schema::ArrowError) -> Error {
     Error::schema(format!("cannot join batches: {error}"))
 }
@@ -123,7 +80,7 @@ impl Joinable for RecordBatch {
     type State = ();
 
     fn bytes(&self) -> usize {
-        slice_bytes(self)
+        mosaico_core::estimate(self)
     }
 
     fn join(_: &mut (), items: Vec<Self>) -> Result<Self> {
@@ -206,7 +163,10 @@ impl Joinable for Merged {
     type State = Shown;
 
     fn bytes(&self) -> usize {
-        self.parts.iter().map(|part| slice_bytes(&part.batch)).sum()
+        self.parts
+            .iter()
+            .map(|part| mosaico_core::estimate(&part.batch))
+            .sum()
     }
 
     fn join(shown: &mut Shown, items: Vec<Self>) -> Result<Self> {

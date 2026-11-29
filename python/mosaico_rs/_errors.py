@@ -44,3 +44,7 @@ class SchemaError(MosaicoError, ValueError):
 
 class StreamClosedError(MosaicoError, ValueError):
     pass
+
+
+class QueryTimeoutError(MosaicoError, TimeoutError):
+    pass

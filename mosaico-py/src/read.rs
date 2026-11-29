@@ -66,6 +66,11 @@ impl SequenceHandler {
     }
 
     #[getter]
+    fn total_size_bytes(&self) -> PyResult<u64> {
+        Ok(self.0.get()?.total_size_bytes())
+    }
+
+    #[getter]
     fn timestamp_ns_min(&self) -> PyResult<Option<i64>> {
         Ok(self.0.get()?.timestamp_ns_min().map(Timestamp::as_ns))
     }

@@ -1,16 +1,42 @@
+import datetime
+import logging
 import socket
 import threading
+from collections.abc import Callable
 from pathlib import Path
+from typing import cast
 
 import numpy as np
 import pyarrow as pa
 import pytest
 
-from mosaicolabs import CompressedImage, Image, ImageFormat
+from mosaicolabs import (
+    IMU,
+    CompressedImage,
+    GRPCCompression,
+    GRPCCompressionAlgorithm,
+    Header,
+    Image,
+    ImageFormat,
+    Message,
+    Quaternion,
+    Serializable,
+    Session,
+    Time,
+    Unmodeled,
+    Vector3d,
+)
+from mosaicolabs.models.core.helpers import resolve_ontology_class
+from pydantic import ValidationError
 
 import mosaico_rs as m
-from mosaico_rs._schema import _type_problem, conform, served_schema
-from mosaico_rs._writer import _timestamps
+from mosaico_rs._client import _compression, _notifications, _page_limit
+from mosaico_rs._reader import Message as ReadMessage
+from mosaico_rs._reader import SequenceHandler
+from mosaico_rs._schema import SPECS, OntologySpec, _type_problem, conform, fill, served_schema, wire_schema
+from mosaico_rs._rows import validated
+from mosaico_rs._views import ImageView, columns
+from mosaico_rs._writer import TopicWriter, _metadata, _timestamps
 
 
 def free_port() -> int:
@@ -50,9 +76,23 @@ def test_connect_errors() -> None:
         m.MosaicoClient.connect("localhost", 6726, timeout=0)
     with pytest.raises(m.InvalidArgumentError):
         m.MosaicoClient.connect("localhost", 6726, compression="brotli")
+    for size in (-1, 1024, (1 << 30) + 1, 1 << 40):
+        with pytest.raises(m.InvalidArgumentError):
+            m.MosaicoClient.connect("localhost", 6726, read_window_size=size)
+    for streams in (-1, 0, 1 << 40):
+        with pytest.raises(m.InvalidArgumentError):
+            m.MosaicoClient.connect("localhost", 6726, max_streams_per_connection=streams)
 
 
-def test_timestamps_are_never_converted() -> None:
+def test_stream_gzip_uncompressed(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING):
+        assert _compression(GRPCCompressionAlgorithm.StreamGzip) is None
+        assert _compression(GRPCCompression(GRPCCompressionAlgorithm.StreamGzip)) is None
+    assert [record.levelno for record in caplog.records] == [logging.WARNING, logging.WARNING]
+    assert all("StreamGzip" in record.getMessage() for record in caplog.records)
+
+
+def test_timestamps_not_converted() -> None:
     assert _timestamps([1, 2]).type == pa.int64()
     assert _timestamps(np.array([1, 2], np.int64)).to_pylist() == [1, 2]
     rejected = (
@@ -68,13 +108,13 @@ def test_timestamps_are_never_converted() -> None:
             _timestamps(value)
 
 
-def test_view_types_match_plain_types() -> None:
+def test_view_types() -> None:
     assert _type_problem(pa.string(), pa.string_view(), "f", frozenset()) is None
     assert _type_problem(pa.binary(), pa.binary_view(), "f", frozenset()) is None
     assert _type_problem(pa.string(), pa.binary_view(), "f", frozenset()) is not None
 
 
-def test_tls_cert_errors_match_sdk(tmp_path: Path) -> None:
+def test_tls_cert_errors(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="does not exist"):
         m.MosaicoClient.connect("localhost", free_port(), tls_cert_path=str(tmp_path / "missing.pem"))
     for path in ("", str(tmp_path)):
@@ -82,7 +122,39 @@ def test_tls_cert_errors_match_sdk(tmp_path: Path) -> None:
             m.MosaicoClient.connect("localhost", free_port(), tls_cert_path=path)
 
 
-def test_tls_connections_send_the_client_hello() -> None:
+def test_from_env_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, int, dict[str, object]]] = []
+
+    def fake(cls: type, host: str, port: int, **kwargs: object) -> None:
+        calls.append((host, port, kwargs))
+
+    monkeypatch.setattr(m.MosaicoClient, "connect", classmethod(fake))
+    monkeypatch.delenv("MOSAICO_TLS_CERT_FILE", raising=False)
+    monkeypatch.delenv("MOSAICO_API_KEY", raising=False)
+    m.MosaicoClient.from_env("h", 1)
+    monkeypatch.setenv("MOSAICO_TLS_CERT_FILE", "ca.pem")
+    monkeypatch.setenv("MOSAICO_API_KEY", "key")
+    m.MosaicoClient.from_env("h", 2, timeout=3)
+    assert calls == [
+        ("h", 1, {"timeout": 5, "enable_tls": False, "tls_cert_path": None, "api_key": None}),
+        ("h", 2, {"timeout": 3, "enable_tls": True, "tls_cert_path": "ca.pem", "api_key": "key"}),
+    ]
+
+
+def test_from_env_errors(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("MOSAICO_TLS_CERT_FILE", str(tmp_path / "missing.pem"))
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        m.MosaicoClient.from_env("localhost", free_port())
+    monkeypatch.setenv("MOSAICO_TLS_CERT_FILE", "")
+    with pytest.raises(m.InvalidArgumentError):
+        m.MosaicoClient.from_env("localhost", free_port())
+    monkeypatch.delenv("MOSAICO_TLS_CERT_FILE")
+    monkeypatch.setenv("MOSAICO_API_KEY", "bad key")
+    with pytest.raises(m.InvalidArgumentError):
+        m.MosaicoClient.from_env("localhost", free_port())
+
+
+def test_tls_client_hello() -> None:
     received: list[bytes] = []
     with socket.socket() as server:
         server.bind(("127.0.0.1", 0))
@@ -110,7 +182,7 @@ def test_tls_connections_send_the_client_hello() -> None:
     assert received and received[0][:1] == b"\x16"
 
 
-def test_columns_without_data_use_the_server_types() -> None:
+def test_empty_columns_types() -> None:
     served = served_schema(CompressedImage)
     assert served.field("data").type == pa.binary_view()
     assert served.field("format").type == pa.string_view()
@@ -122,7 +194,7 @@ def test_columns_without_data_use_the_server_types() -> None:
     assert conform(expected, pa.schema([pa.field("a", pa.int64())])).field("s").type == pa.string_view()
 
 
-def test_png_helpers_match_the_sdk_layout() -> None:
+def test_png_layout() -> None:
     frame = (np.arange(30 * 40, dtype=np.uint32) % 251).astype(np.uint8).reshape(30, 40)
     image = m.image_from_linear_pixels(frame, stride=40, height=30, width=40, encoding="mono8")
     assert image.format is ImageFormat.PNG
@@ -144,7 +216,84 @@ def test_png_helpers_match_the_sdk_layout() -> None:
     assert encoded.column("data")[1].as_py() == b"jpeg"
 
 
-def test_png_decoding_matches_the_sdk() -> None:
+def test_png_copies_writable_buffer() -> None:
+    frame = np.random.default_rng(5).integers(0, 255, (4000, 4000), dtype=np.uint8)
+    original = frame.tobytes()
+    start = threading.Event()
+
+    def overwrite() -> None:
+        start.wait()
+        frame[:] = 255
+
+    writer = threading.Thread(target=overwrite)
+    writer.start()
+    start.set()
+    encoded = m.encode_png(frame, height=4000, stride=4000)
+    writer.join()
+    assert m.decode_png(encoded) == original
+
+
+def test_notification_times() -> None:
+    utc = datetime.timezone.utc
+    items = [("seq", None, "error", "a", "2026-11-29 10:00:00.5 UTC"), ("seq", "/t", "error", "b", "2026-11-29T10:00:00")]
+    first, second = _notifications(items)
+    assert first.created_datetime == datetime.datetime(2026, 11, 29, 10, 0, 0, 500000, tzinfo=utc)
+    assert second.created_datetime == datetime.datetime(2026, 11, 29, 10, tzinfo=utc)
+    assert (first.topic_name, second.topic_name) == (None, "/t")
+
+
+class RowCore:
+    generic = False
+
+    def __init__(self) -> None:
+        self.rows: list[pa.RecordBatch] = []
+
+    def push_row(self, row: pa.RecordBatch) -> None:
+        self.rows.append(row)
+
+
+def test_push_row_path() -> None:
+    tagged = cast(
+        type[Unmodeled],
+        resolve_ontology_class(
+            ontology_tag="TestRowTags",
+            schema=pa.struct([pa.field("tags", pa.map_(pa.string(), pa.int64())), pa.field("n", pa.int32())]),
+        ),
+    )
+    core = RowCore()
+    writer = TopicWriter(core, tagged, wire_schema(tagged))  # pyright: ignore[reportArgumentType]
+    writer.push(Message(timestamp_ns=1, data=tagged(raw_data={"tags": [("a", 1)], "n": 1})))
+    writer.push(ReadMessage(2, tagged(raw_data={"tags": [("b", 2)], "n": 2})))
+    assert [row.schema for row in core.rows] == [wire_schema(tagged)] * 2
+    assert [row.to_pylist() for row in core.rows] == [
+        [{"timestamp_ns": 1, "tags": [("a", 1)], "n": 1}],
+        [{"timestamp_ns": 2, "tags": [("b", 2)], "n": 2}],
+    ]
+
+
+class SessionsCore:
+    sessions = [("seq:01", 5, None, ["/a"], False), ("seq:02", 7, 9, ["/b"], True)]
+
+
+def test_sessions_are_sdk() -> None:
+    handler = SequenceHandler(None, SessionsCore())  # pyright: ignore[reportArgumentType]
+    first, second = handler.sessions
+    assert type(first) is Session
+    assert first == Session(locator="seq:01", created_timestamp=5, locked=False, completed_timestamp=None, topics=["/a"])
+    assert second == Session(locator="seq:02", created_timestamp=7, locked=True, completed_timestamp=9, topics=["/b"])
+
+
+def test_png_empty_image() -> None:
+    for height, stride in ((0, 0), (0, 10), (3, 0)):
+        image = m.image_from_linear_pixels(b"", stride=stride, height=height, width=0, encoding="mono8")
+        assert image.format is ImageFormat.RAW and image.data == b""
+    with pytest.raises(m.InvalidArgumentError):
+        m.image_from_linear_pixels(b"", stride=4, height=3, width=4, encoding="mono8")
+    with pytest.raises(m.InvalidArgumentError):
+        m.encode_png(b"", height=0, stride=0)
+
+
+def test_png_decoding() -> None:
     import io
 
     from PIL import Image as PILImage
@@ -182,7 +331,26 @@ def test_png_decoding_matches_the_sdk() -> None:
     assert decoded_table.column("data").to_pylist() == [gray.tobytes(), b"jpeg", gray.tobytes()] * 4
 
 
-def test_png_threads_can_be_limited() -> None:
+def test_png_helpers_release_input() -> None:
+    noise = np.random.default_rng(3).integers(0, 255, (300, 1000), dtype=np.uint8)
+    payload = pa.schema(list(Image.__msco_pyarrow_struct__))
+    cases: list[tuple[ImageFormat, Callable[[pa.RecordBatch], object]]] = [
+        (ImageFormat.RAW, m.encode_png_batch),
+        (ImageFormat.PNG, m.decode_png_batch),
+        (ImageFormat.PNG, lambda batch: m.decode_png_table(pa.Table.from_batches([batch]))),
+    ]
+    for format, helper in cases:
+        rows = [m.image_from_linear_pixels(noise, 1000, 300, 1000, "mono8", format=format).model_dump()] * 6
+        base = pa.total_allocated_bytes()
+        batch = pa.RecordBatch.from_pylist(rows, schema=payload)
+        size = pa.total_allocated_bytes() - base
+        out = helper(batch)
+        del batch
+        assert pa.total_allocated_bytes() - base < size / 10, format
+        del out
+
+
+def test_png_threads() -> None:
     import os
     import subprocess
     import sys
@@ -202,3 +370,321 @@ def test_png_threads_can_be_limited() -> None:
         env = {**os.environ, "MOSAICO_PNG_THREADS": value}
         out = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=True)
         assert out.stdout.startswith(expected), out.stdout
+
+
+def full_imu(i: int) -> IMU:
+    header = Header(timestamp=Time(seconds=i, nanoseconds=7), frame_id="imu", sample_counter=i)
+    cov = [float(i)] * 9
+    return IMU(
+        header=header,
+        acceleration=Vector3d(x=i, y=0.5, z=9.81, header=header, covariance=cov, covariance_type=1),
+        angular_velocity=Vector3d(x=-i, y=0.0, z=0.1),
+        orientation=Quaternion(x=0.0, y=0.0, z=0.0, w=1.0, covariance=cov, covariance_type=2),
+    )
+
+
+def model_views(ontology: type[Serializable], rows: list[dict[str, object]], schema: pa.Schema | None = None) -> tuple[OntologySpec, list[object]]:
+    spec = SPECS[ontology]
+    received = schema or spec.schema
+    batch = pa.RecordBatch.from_pylist([{"timestamp_ns": i, **r} for i, r in enumerate(rows)], schema=received)
+    timestamps = list(range(len(rows)))
+    cols = columns(fill(batch, conform(spec.schema, received)), timestamps)
+    return spec, [spec.view(cols, i) for i in range(len(rows))]
+
+
+def test_get_data_models() -> None:
+    sources: list[Serializable] = [
+        full_imu(3),
+        IMU(acceleration=Vector3d(x=1.0, y=2.0, z=3.0), angular_velocity=Vector3d(x=4.0, y=5.0, z=6.0)),
+        Image(data=b"\x00\x01" * 8, format=ImageFormat.RAW, width=4, height=2, stride=8, encoding="mono16", is_bigendian=False, header=Header(frame_id="cam")),
+        Image(data=b"", format=ImageFormat.PNG, width=0, height=0, stride=0, encoding="rgb8"),
+        CompressedImage(data=b"\xff\xd8jpeg", format=ImageFormat.JPEG, header=Header(timestamp=Time(seconds=1, nanoseconds=2))),
+    ]
+    for source in sources:
+        spec, (view,) = model_views(type(source), [source.model_dump()])
+        built = spec.build(view)
+        assert built == source
+        assert type(built) is type(source)
+        assert built.model_dump() == source.model_dump()
+
+
+def test_image_bytes_reused() -> None:
+    rows = [
+        Image(data=bytes([i]) * 64, format=ImageFormat.RAW, width=8, height=8, stride=8, encoding="mono8").model_dump()
+        for i in range(2)
+    ]
+    spec, (first, second) = model_views(Image, rows)
+    assert isinstance(first, ImageView) and isinstance(second, ImageView)
+    assert "data=<64 bytes>" in repr(first)
+    assert first._c._last is None
+    data = first.data
+    assert first.data is data
+    built = spec.build(first)
+    assert isinstance(built, Image) and built.data is data
+    assert second.data == bytes([1]) * 64
+    assert first.data == bytes([0]) * 64
+    _, (empty,) = model_views(CompressedImage, [{"data": None, "format": "jpeg"}])
+    assert "data=<SchemaError>" in repr(empty)
+
+
+def test_get_data_fresh() -> None:
+    spec, (view,) = model_views(IMU, [full_imu(1).model_dump()])
+    first = spec.build(view)
+    second = spec.build(view)
+    assert first == second and first is not second
+    assert isinstance(first, IMU) and first.acceleration.covariance is not None
+    first.acceleration.covariance[0] = 99.0
+    first.header = None
+    again = spec.build(view)
+    assert again == second == full_imu(1)
+
+
+def test_get_data_errors() -> None:
+    imu = full_imu(1).model_dump()
+    imu["acceleration"]["x"] = None
+    spec, (view,) = model_views(IMU, [imu])
+    with pytest.raises(m.SchemaError, match="acceleration.x"):
+        spec.build(view)
+    imu = full_imu(1).model_dump()
+    imu["header"]["timestamp"]["nanoseconds"] = 1_000_000_000
+    spec, (view,) = model_views(IMU, [imu])
+    with pytest.raises(ValidationError, match="Nanoseconds"):
+        spec.build(view)
+    image = CompressedImage(data=b"x", format=ImageFormat.JPEG).model_dump()
+    image["format"] = "bogus"
+    spec, (view,) = model_views(CompressedImage, [image])
+    with pytest.raises(m.SchemaError, match="unknown image format"):
+        spec.build(view)
+    image = CompressedImage(data=b"x", format=ImageFormat.JPEG).model_dump()
+    image["data"] = None
+    spec, (view,) = model_views(CompressedImage, [image])
+    with pytest.raises(m.SchemaError, match="data"):
+        spec.build(view)
+
+
+def test_get_data_missing_optional() -> None:
+    source = full_imu(2)
+    received = pa.schema([f for f in SPECS[IMU].schema if f.name not in ("orientation", "header")])
+    rows = [{k: v for k, v in source.model_dump().items() if k not in ("orientation", "header")}]
+    spec, (view,) = model_views(IMU, rows, received)
+    assert spec.build(view) == source.model_copy(update={"orientation": None, "header": None})
+
+
+def test_get_data_fast_path() -> None:
+    def slow(view: object) -> Serializable:
+        raise AssertionError("slow path used")
+
+    sources: list[Serializable] = [
+        full_imu(4),
+        CompressedImage(data=b"\xff\xd8", format=ImageFormat.JPEG),
+        Image(data=b"\x01" * 6, format=ImageFormat.RAW, width=3, height=2, stride=3, encoding="mono8"),
+    ]
+    for source in sources:
+        _, (view,) = model_views(type(source), [source.model_dump()])
+        assert validated(type(source), slow)(view) == source
+
+
+def test_get_data_extra_columns() -> None:
+    sources = [full_imu(i) for i in range(5)]
+    base = SPECS[IMU].schema
+    header = base.field("header").type
+    assert isinstance(header, pa.StructType)
+    time = header.field("timestamp").type
+    assert isinstance(time, pa.StructType)
+    extra_time = pa.struct([*time, pa.field("leap", pa.timestamp("ms"))])
+    extra_header = pa.struct([pa.field("timestamp", extra_time) if f.name == "timestamp" else f for f in header])
+    received = pa.schema(
+        [pa.field("header", extra_header) if f.name == "header" else f for f in base] + [pa.field("stamp", pa.timestamp("ms"))]
+    )
+    rows: list[dict[str, object]] = []
+    for s in sources:
+        row = s.model_dump()
+        assert isinstance(row["header"], dict)
+        timestamp = row["header"]["timestamp"]
+        assert isinstance(timestamp, dict)
+        timestamp["leap"] = 2**62
+        row["stamp"] = 2**62
+        rows.append(row)
+    spec, views = model_views(IMU, rows, received)
+    assert [spec.build(v) for v in views] == sources
+
+
+def test_get_data_many_rows() -> None:
+    sources = [full_imu(i) for i in range(7)]
+    spec, views = model_views(IMU, [s.model_dump() for s in sources])
+    assert [spec.build(v) for v in reversed(views)] == sources[::-1]
+
+
+def test_metadata_bad_key() -> None:
+    with pytest.raises(m.InvalidArgumentError, match="'a.b'"):
+        _metadata({"a.b": 1})
+    with pytest.raises(m.InvalidArgumentError, match=r"'x\[0\]\.a--b'"):
+        _metadata({"x": [{"a--b": 1}]})
+    with pytest.raises(m.InvalidArgumentError, match="key 'n. ok .'"):
+        _metadata({"n": {" ok ": {"": 1}}})
+    with pytest.raises(m.InvalidArgumentError):
+        _metadata([1])  # pyright: ignore[reportArgumentType]
+    assert _metadata({"valid-key 123": {"a_b": [{"c": 1}]}}) == '{"valid-key 123": {"a_b": [{"c": 1}]}}'
+    assert _metadata({}) == "{}"
+    assert _metadata(None) is None
+
+
+def test_metadata_nan() -> None:
+    with pytest.raises(m.InvalidArgumentError):
+        _metadata({"x": float("nan")})
+    with pytest.raises(m.InvalidArgumentError):
+        _metadata({"x": [float("inf")]})
+    with pytest.raises(TypeError):
+        _metadata({"x": object()})
+
+
+def test_page_limit_errors() -> None:
+    assert _page_limit("limit", 0) == 0
+    assert _page_limit("limit", np.int64(7)) == 7
+    assert _page_limit("limit", 2**32 - 1) == 2**32 - 1
+    with pytest.raises(m.InvalidArgumentError, match="limit must be >= 0, got -1"):
+        _page_limit("limit", -1)
+    with pytest.raises(m.InvalidArgumentError, match="at most 4294967295"):
+        _page_limit("limit", 2**32)
+    with pytest.raises(m.InvalidArgumentError, match="must be an int, not str"):
+        _page_limit("limit", "x")
+    with pytest.raises(m.InvalidArgumentError):
+        _page_limit("limit", 1.5)
+
+
+class _FakeStream:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def next_batch(self, seq: int, contended: bool = False) -> object:
+        return object()
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_streamers_close_on_import_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from mosaico_rs import _reader
+
+    def boom(raw: object, schema: pa.Schema) -> pa.RecordBatch:
+        raise ValueError("bad batch")
+
+    monkeypatch.setattr(_reader, "_import", boom)
+    batches = _FakeStream()
+    with pytest.raises(ValueError, match="bad batch"):
+        next(_reader.TopicBatchStreamer(batches, pa.schema([])))  # pyright: ignore[reportArgumentType]
+    assert batches.closed
+    data = _FakeStream()
+    spec = SimpleNamespace(view=None)
+    streamer = _reader.TopicDataStreamer(data, spec, pa.schema([]), pa.schema([]))  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValueError, match="bad batch"):
+        next(streamer)
+    assert data.closed
+    with pytest.raises(m.StreamClosedError):
+        next(streamer)
+
+
+def test_null_timestamp_closes(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from mosaico_rs import _reader
+
+    batch = pa.record_batch({"timestamp_ns": pa.array([1, None], pa.int64())})
+    monkeypatch.setattr(_reader, "_import", lambda raw, schema: batch)
+    data = _FakeStream()
+    streamer = _reader.TopicDataStreamer(data, SimpleNamespace(view=None), batch.schema, batch.schema)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(m.SchemaError, match="timestamp_ns"):
+        next(streamer)
+    assert data.closed
+
+
+class _ClosedElsewhere(_FakeStream):
+    def __init__(self) -> None:
+        super().__init__()
+        self.closes = 0
+
+    def is_closed(self) -> bool:
+        return True
+
+    def close(self) -> None:
+        self.closes += 1
+
+
+def test_closed_elsewhere_closes() -> None:
+    from types import SimpleNamespace
+
+    from mosaico_rs import _reader
+
+    data = _ClosedElsewhere()
+    streamer = _reader.TopicDataStreamer(data, SimpleNamespace(view=None), pa.schema([]), pa.schema([]))  # pyright: ignore[reportArgumentType]
+    with pytest.raises(m.StreamClosedError):
+        next(streamer)
+    assert data.closes == 1
+    windows = _ClosedElsewhere()
+    merged = _reader.SequenceDataStreamer(windows, [], [])  # pyright: ignore[reportArgumentType]
+    with pytest.raises(m.StreamClosedError):
+        merged.next_timestamp()
+    assert windows.closes == 1
+
+
+class _Exported(_FakeStream):
+    schema = pa.schema([("timestamp_ns", pa.int64())])
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.seen: list[int] = []
+
+    def export(self, seen: int) -> object:
+        self.seen.append(seen)
+        return object()
+
+
+def test_export_after_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:
+    from mosaico_rs import _reader
+
+    batch = pa.record_batch({"timestamp_ns": pa.array([1], pa.int64())})
+
+    def interrupted(raw: object, schema: pa.Schema) -> pa.RecordBatch:
+        raise KeyboardInterrupt
+
+    stream = _Exported()
+    streamer = _reader.TopicBatchStreamer(stream, batch.schema)  # pyright: ignore[reportArgumentType]
+    monkeypatch.setattr(_reader, "_import", lambda raw, schema: batch)
+    next(streamer)
+    monkeypatch.setattr(_reader, "_import", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        next(streamer)
+    assert not stream.closed
+    streamer.__arrow_c_stream__()
+    assert stream.seen == [1]
+
+
+def test_message_from_object() -> None:
+    imu = full_imu(1)
+    message = m.Message(timestamp_ns=5, data=imu)
+    assert message.get_data() is imu
+    assert message.get_data(IMU) is imu
+    assert message.get_data(CompressedImage) is None
+    assert message.ontology_type() is IMU
+    assert message.ontology_tag() == "IMU"
+    with pytest.raises(m.InvalidArgumentError):
+        m.Message(5, {"x": 1})
+
+
+def test_view_repr() -> None:
+    imu = full_imu(1).model_dump()
+    imu["acceleration"]["x"] = None
+    _, (view,) = model_views(IMU, [imu])
+    shown = repr(view)
+    assert shown.startswith("IMUView(header=HeaderView(timestamp=TimeView(seconds=1, nanoseconds=7), frame_id='imu'")
+    assert "x=<SchemaError>, y=0.5" in shown
+    assert "z=0.0, w=1.0)" in shown
+    _, (image,) = model_views(CompressedImage, [CompressedImage(data=b"abc", format=ImageFormat.JPEG).model_dump()])
+    assert "data=<3 bytes>" in repr(image)
+    message = m.Message(5, image, SPECS[CompressedImage])
+    assert repr(message).startswith("Message(timestamp_ns=5, data=CompressedImageView(")

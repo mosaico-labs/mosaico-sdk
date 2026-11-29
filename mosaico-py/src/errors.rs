@@ -14,6 +14,7 @@ pyo3::import_exception!(mosaico_rs._errors, ServerError);
 pyo3::import_exception!(mosaico_rs._errors, StreamError);
 pyo3::import_exception!(mosaico_rs._errors, SchemaError);
 pyo3::import_exception!(mosaico_rs._errors, StreamClosedError);
+pyo3::import_exception!(mosaico_rs._errors, QueryTimeoutError);
 
 pub(crate) fn to_py(error: Error) -> PyErr {
     let message = error.to_string();

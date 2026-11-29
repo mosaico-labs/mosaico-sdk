@@ -242,6 +242,7 @@ class TopicWriter:
         self._schema = schema
         self._payload = pa.schema(list(ontology.__msco_pyarrow_struct__))
         self._kind = _RECORD_KINDS.get(ontology)
+        self._generic = self._kind is None and core.generic
         self._dropped_warned = False
 
     def __enter__(self) -> TopicWriter:
@@ -306,10 +307,21 @@ class TopicWriter:
         if self._kind is not None:
             self._core.push(self._kind, timestamp, data)
             return
+        if self._generic:
+            try:
+                encoded = data._encode()
+                if type(encoded) is not dict:
+                    encoded = dict(encoded)
+            except Exception as e:
+                raise self._core.reject(f"cannot convert the message: {e}") from None
+            self._core.push_values(timestamp, encoded)
+            return
         try:
-            if not isinstance(message, Message):
-                message = Message(timestamp_ns=timestamp, data=data)
-            row = pa.RecordBatch.from_pylist([message._encode()], schema=self._schema)
+            if isinstance(message, Message):
+                encoded = message._encode()
+            else:
+                encoded = {**data._encode(), "timestamp_ns": timestamp}
+            row = pa.RecordBatch.from_pylist([encoded], schema=self._schema)
         except Exception as e:
             raise self._core.reject(f"cannot convert the message: {e}") from None
         self._core.push_row(row)

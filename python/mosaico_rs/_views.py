@@ -1,16 +1,19 @@
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Any, ClassVar, TypeVar, final
+import enum
+import re
+from collections.abc import Callable, Iterable
+from types import MappingProxyType
+from typing import Any, ClassVar, SupportsIndex, final
 
 import pyarrow as pa
-from mosaicolabs import IMU, CompressedImage, Header, Image, ImageFormat, Quaternion, Serializable, Time, Vector3d
-from pydantic import ValidationError
+from mosaicolabs import IMU, CompressedImage, Header, Image, ImageFormat, Quaternion, Time, Vector3d
 
 from ._errors import SchemaError
 
 
 _SPARSE = 4
+LISTS = (pa.ListType, pa.LargeListType, pa.FixedSizeListType, pa.ListViewType, pa.LargeListViewType)
 
 
 class Usage:
@@ -40,6 +43,8 @@ class Columns:
         self._dicts: list[dict[str, Any]] | None = None
         self._binary: list[str] = []
         self._last: tuple[str, int, Any] | None = None
+        self._fix: Any = None
+        self._memo: dict[tuple[str, str], Any] = {}
 
     def _field(self, name: str) -> pa.Array:
         array = self._raw.get(name)
@@ -77,11 +82,17 @@ class Columns:
 
     def _rows(self, model: pa.StructType) -> list[dict[str, Any]]:
         present = self._array.type
+        rows = len(self._array)
         fields = [f for f in model if present.get_field_index(f.name) >= 0]
+        if not fields:
+            return [{} for _ in range(rows)]
         self._binary = [f.name for f in fields if _is_binary(present.field(f.name).type)]
-        kept = [f for f in fields if f.name not in self._binary]
-        children = [_project(self._array.field(f.name), f.type) for f in kept]
-        return pa.RecordBatch.from_arrays(children, names=[f.name for f in kept]).to_pylist()
+        binary = set(self._binary)
+        children = [
+            pa.nulls(rows) if f.name in binary else _project(self._array.field(f.name), f.type) for f in fields
+        ]
+        batch = pa.RecordBatch.from_arrays(children, names=[f.name for f in fields])
+        return pylist(batch, any(has_map(child.type) for child in children))
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
@@ -90,12 +101,90 @@ class Columns:
         if isinstance(child, pa.StructArray):
             path = f"{self._path}.{name}" if self._path else name
             value: Any = Columns(child, path, self._timestamps)
-        elif isinstance(child.type, pa.ListType):
-            value = [None if v is None else tuple(v) for v in child.to_pylist()]
         else:
-            value = child.to_pylist()
+            freeze = freezer(child.type)
+            value = pylist(child, has_map(child.type))
+            if freeze is None:
+                pass
+            elif isinstance(value, _Partial):
+                value = _Partial(v if v is None or isinstance(v, _Failed) else freeze(v) for v in value)
+            else:
+                value = [None if v is None else freeze(v) for v in value]
         setattr(self, name, value)
         return value
+
+
+def has_map(t: pa.DataType) -> bool:
+    if isinstance(t, pa.MapType):
+        return True
+    if isinstance(t, pa.StructType):
+        return any(has_map(f.type) for f in t)
+    if isinstance(t, LISTS):
+        return has_map(t.value_type)
+    return False
+
+
+class _Failed:
+    __slots__ = ("error",)
+
+    def __init__(self, error: KeyError) -> None:
+        self.error = error
+
+
+class _Partial(list[Any]):
+    __slots__ = ()
+
+    def __init__(self, values: Iterable[Any]) -> None:
+        super().__init__(values)
+
+    def __getitem__(self, index: SupportsIndex) -> Any:  # pyright: ignore[reportIncompatibleMethodOverride]
+        value = super().__getitem__(index)
+        if isinstance(value, _Failed):
+            raise KeyError(*value.error.args)
+        return value
+
+
+def pylist(values: pa.Array | pa.RecordBatch, maps: bool) -> list[Any]:
+    if not maps:
+        return values.to_pylist()
+    try:
+        return values.to_pylist(maps_as_pydicts="strict")
+    except KeyError:
+        return _Partial(_one(values, i) for i in range(len(values)))
+
+
+def _one(values: pa.Array | pa.RecordBatch, row: int) -> Any:
+    try:
+        return values.slice(row, 1).to_pylist(maps_as_pydicts="strict")[0]
+    except KeyError as e:
+        return _Failed(e)
+
+
+def freezer(t: pa.DataType) -> Callable[[Any], Any] | None:
+    if isinstance(t, pa.MapType):
+        item = freezer(t.item_type)
+        if item is None:
+            return MappingProxyType
+
+        def frozen_map(v: dict[Any, Any]) -> MappingProxyType[Any, Any]:
+            return MappingProxyType({k: None if x is None else item(x) for k, x in v.items()})
+
+        return frozen_map
+    if isinstance(t, pa.StructType):
+        steps = {f.name: step for f in t if (step := freezer(f.type)) is not None}
+        if not steps:
+            return MappingProxyType
+
+        def frozen_struct(v: dict[str, Any]) -> MappingProxyType[str, Any]:
+            return MappingProxyType({k: x if x is None or (step := steps.get(k)) is None else step(x) for k, x in v.items()})
+
+        return frozen_struct
+    if not isinstance(t, LISTS):
+        return None
+    inner = freezer(t.value_type)
+    if inner is None:
+        return tuple
+    return lambda v: tuple(None if x is None else inner(x) for x in v)
 
 
 def _project(array: pa.Array, model: pa.DataType) -> pa.Array:
@@ -107,6 +196,8 @@ def _project(array: pa.Array, model: pa.DataType) -> pa.Array:
     children = [_project(child, f.type) for child, f in zip(originals, fields)]
     if len(fields) == present.num_fields and all(a is b for a, b in zip(children, originals)):
         return array
+    if not fields:
+        return pa.StructArray.from_buffers(pa.struct([]), len(array), [array.buffers()[0]], offset=array.offset)
     mask = array.is_null() if array.null_count else None
     return pa.StructArray.from_arrays(children, names=[f.name for f in fields], mask=mask)
 
@@ -140,15 +231,23 @@ def _bytes(columns: Columns, name: str, row: int) -> bytes:
     return value
 
 
+def words(name: str) -> str:
+    return re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name).lower()
+
+
+def unknown(kind: type[enum.Enum], value: Any, columns: Columns, name: str, row: int) -> SchemaError:
+    path = f"{columns._path}.{name}" if columns._path else name
+    return SchemaError(
+        f"unknown {words(kind.__name__)} {value!r} in {path} at timestamp_ns={columns._timestamps[row]}"
+    )
+
+
 def _image_format(columns: Columns, row: int) -> ImageFormat:
     value = _required(columns, "format", row)
     try:
         return ImageFormat(value)
     except ValueError:
-        path = f"{columns._path}.format" if columns._path else "format"
-        raise SchemaError(
-            f"unknown image format {value!r} in {path} at timestamp_ns={columns._timestamps[row]}"
-        ) from None
+        raise unknown(ImageFormat, value, columns, "format", row) from None
 
 
 def _struct(parent: Columns, name: str, row: int) -> Columns | None:
@@ -167,8 +266,9 @@ class _View:
         for name in self._FIELDS:
             if name in self._BINARY:
                 size = self._binary_size(name)
-                parts.append(f"{name}=<SchemaError>" if size is None else f"{name}=<{size} bytes>")
-                continue
+                if size is not None:
+                    parts.append(f"{name}=<{size} bytes>")
+                    continue
             try:
                 value = getattr(self, name)
             except Exception as e:
@@ -467,21 +567,3 @@ def image_model(v: ImageView) -> Image:
 def compressed_image_model(v: CompressedImageView) -> CompressedImage:
     return CompressedImage(header=_header(v.header), data=v.data, format=v.format)
 
-
-M = TypeVar("M", bound=Serializable)
-
-
-def validated(model: type[M], build: Callable[[Any], M]) -> Callable[[Any], M]:
-    validate = model.__pydantic_validator__.validate_python
-    fields = pa.struct(list(model.__msco_pyarrow_struct__))
-
-    def fast(view: Any) -> M:
-        c = view._c
-        if not c._whole():
-            return build(view)
-        try:
-            return validate(c._row(view._i, fields))
-        except ValidationError:
-            return build(view)
-
-    return fast

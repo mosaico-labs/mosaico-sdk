@@ -3,13 +3,14 @@ from __future__ import annotations
 import operator
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Any, get_args
+from typing import Any
 
 import pyarrow as pa
 from mosaicolabs import IMU, CompressedImage, Image, Message, Serializable
 from pydantic import BaseModel
 
 from ._errors import InvalidArgumentError
+from ._rows import submodel, validated
 from ._views import (
     Columns,
     CompressedImageView,
@@ -18,7 +19,6 @@ from ._views import (
     compressed_image_model,
     image_model,
     imu_model,
-    validated,
 )
 
 _INT64_MIN = -(2**63)
@@ -67,19 +67,9 @@ def _optional(model: type[BaseModel], path: str) -> Iterable[str]:
         name = f"{path}.{name}" if path else name
         if not info.is_required():
             yield name
-        nested = _model(info.annotation)
+        nested = submodel(info.annotation)
         if nested is not None:
             yield from _optional(nested, name)
-
-
-def _model(annotation: Any) -> type[BaseModel] | None:
-    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-        return annotation
-    for arg in get_args(annotation):
-        model = _model(arg)
-        if model is not None:
-            return model
-    return None
 
 
 SPECS: dict[type[Serializable], OntologySpec] = {
@@ -87,7 +77,6 @@ SPECS: dict[type[Serializable], OntologySpec] = {
     Image: _spec(Image, ImageView, validated(Image, image_model)),
     CompressedImage: _spec(CompressedImage, CompressedImageView, validated(CompressedImage, compressed_image_model)),
 }
-SPECS_BY_TAG: dict[str, OntologySpec] = {spec.tag: spec for spec in SPECS.values()}
 
 
 _VIEWS = {pa.string_view(): pa.string(), pa.binary_view(): pa.binary()}

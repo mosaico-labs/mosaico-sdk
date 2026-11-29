@@ -63,6 +63,8 @@ def image_from_linear_pixels(
 ) -> Image:
     target = _image_format(format)
     pixels = data if isinstance(data, Buffer) else bytes(data)
+    if target is ImageFormat.PNG and height * stride == 0 and _bytes_view(pixels).nbytes == 0:
+        target = ImageFormat.RAW
     payload = encode_png(pixels, height, stride) if target is ImageFormat.PNG else bytes(pixels)
     return Image(
         data=payload,

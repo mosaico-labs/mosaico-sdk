@@ -15,6 +15,7 @@ use crate::errors::{
 };
 use crate::record;
 use crate::runtime::{Closing, ProcessBound, enter, run, run_now, wait, wait_closing};
+use crate::values::Stager;
 
 #[pyclass(frozen, module = "mosaico_rs._core")]
 pub(crate) struct SequenceWriter {
@@ -151,6 +152,7 @@ impl SequenceWriter {
             }
         };
         let schema = import_schema(schema)?;
+        let stager = Stager::new(py, &schema);
         let metadata = user_metadata(metadata)?;
         let _entered = enter(self.interrupter.id())?;
         let inner = self.inner.get()?;
@@ -182,7 +184,12 @@ impl SequenceWriter {
             }
             Closing::Interrupted(_, signal) | Closing::Abandoned(signal) => return Err(signal),
         };
-        Ok(TopicWriter::new(writer, self.interrupter.clone(), on_error))
+        Ok(TopicWriter::new(
+            writer,
+            self.interrupter.clone(),
+            on_error,
+            stager,
+        ))
     }
 
     fn finish(&self, py: Python<'_>) -> PyResult<Option<Py<PyBaseException>>> {
@@ -235,6 +242,7 @@ pub(crate) struct TopicWriter(
     SchemaLock<Option<Arc<KnownSchema>>>,
     Interrupter,
     TopicLevelErrorPolicy,
+    Option<Stager>,
 );
 
 impl TopicWriter {
@@ -242,12 +250,14 @@ impl TopicWriter {
         writer: mosaico_core::TopicWriter,
         interrupter: Interrupter,
         on_error: TopicLevelErrorPolicy,
+        stager: Option<Stager>,
     ) -> Self {
         Self(
             ProcessBound::new(writer),
             SchemaLock::new(None),
             interrupter,
             on_error,
+            stager,
         )
     }
 
@@ -335,6 +345,31 @@ impl TopicWriter {
                 push_value(py, writer, timestamp_ns, record::compressed_image(data))
             }
             other => Err(invalid(format!("unknown record kind '{other}'"))),
+        }
+    }
+
+    #[getter]
+    fn generic(&self) -> bool {
+        self.4.is_some()
+    }
+
+    fn push_values(
+        &self,
+        py: Python<'_>,
+        timestamp_ns: i64,
+        row: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
+        let writer = self.0.get()?;
+        let _entered = enter(self.2.id())?;
+        let Some(stager) = &self.4 else {
+            return Err(invalid("this topic does not take rows of values"));
+        };
+        match stager.stage(row) {
+            Ok(values) => run_now(py, writer.push_values(timestamp_ns, &values)),
+            Err(problem) => {
+                let error = Error::invalid_argument(problem.into_message()?);
+                Err(to_py(wait(py, writer.reject(error))?))
+            }
         }
     }
 

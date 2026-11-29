@@ -3,9 +3,11 @@ mod arrow;
 mod client;
 mod errors;
 mod image;
+mod query;
 mod read;
 mod record;
 mod runtime;
+mod values;
 mod write;
 
 use pyo3::prelude::*;
@@ -20,11 +22,15 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<read::WindowStream>()?;
     m.add_class::<arrow::ffi::SchemaHolder>()?;
     m.add_class::<arrow::ffi::RawBatch>()?;
+    m.add_class::<query::ResponseTopic>()?;
     m.add_class::<write::SequenceWriter>()?;
     m.add_class::<write::TopicWriter>()?;
+    m.add_function(wrap_pyfunction!(query::clusterize_topics, m)?)?;
+    m.add_function(wrap_pyfunction!(query::intersect_topics, m)?)?;
     m.add_function(wrap_pyfunction!(write::topic_name, m)?)?;
     m.add_function(wrap_pyfunction!(write::check_sequence_name, m)?)?;
     m.add_function(wrap_pyfunction!(write::check_user_metadata, m)?)?;
+    m.add_function(wrap_pyfunction!(values::encode_rows, m)?)?;
     m.add_function(wrap_pyfunction!(image::encode_png, m)?)?;
     m.add_function(wrap_pyfunction!(image::encode_png_batch, m)?)?;
     m.add_function(wrap_pyfunction!(image::decode_png, m)?)?;
