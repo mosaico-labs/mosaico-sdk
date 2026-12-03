@@ -1,5 +1,7 @@
+import time
 import uuid
 from collections.abc import Callable, Iterator
+from functools import partial
 from typing import Any
 
 import mosaicolabs as S
@@ -10,7 +12,7 @@ from mosaicolabs.query.topic_cluster import TimestampRange
 
 import mosaico_rs as m
 
-from .conftest import PAYLOAD, PORT, STEP_NS, T0, imu_rows, timestamps
+from .conftest import PAYLOAD, PORT, STEP_NS, T0, Proxy, imu_rows, timestamps
 
 N = 200
 JOINTS = pa.schema(list(RobotJoint.__msco_pyarrow_struct__))
@@ -139,7 +141,7 @@ def test_data_queries(client: m.MosaicoClient, sdk: Any, data: dict[str, Any]) -
         ("outside", on(x.outside(-300.0, 300.0)), [], None),
         ("in", on(x.in_(3.0, 4.0)), imu_a, None),
         ("eq", on(x.eq(5.0)), imu_a, None),
-        ("neq", on(x.neq(3.0)), imu_ab, "neq"),
+        ("neq", on(x.neq(3.0)), imu_ab, None),
         ("ts gt", on(IMU.Q.timestamp_ns.gt(ts(N - 1) - 1)), imu_ab, "ts_strict"),
         ("ts lt", on(IMU.Q.timestamp_ns.lt(ts(0) + 1)), imu_ab, "ts_strict"),
         ("ts geq", on(IMU.Q.timestamp_ns.geq(ts(N - 1))), imu_ab, None),
@@ -155,9 +157,9 @@ def test_data_queries(client: m.MosaicoClient, sdk: Any, data: dict[str, Any]) -
         ("list names", on(RobotJoint.Q.names.any().match("j*")), joints, None),
         ("list agg", on(RobotJoint.Q.positions.max().gt(150.0)), joints, None),
         ("list all none", on(RobotJoint.Q.positions.all().gt(150.0)), [], None),
-        ("list any neq", on(RobotJoint.Q.positions.any().neq(5.0)), joints, "neq"),
-        ("list all neq", on(RobotJoint.Q.positions.all().neq(5.0)), joints, "neq"),
-        ("list index neq", on(RobotJoint.Q.positions[0].neq(5.0)), joints, "neq"),
+        ("list any neq", on(RobotJoint.Q.positions.any().neq(5.0)), joints, None),
+        ("list all neq", on(RobotJoint.Q.positions.all().neq(5.0)), joints, None),
+        ("list index neq", on(RobotJoint.Q.positions[0].neq(5.0)), joints, None),
         ("two tags", on(x.gt(150.0), RobotJoint.Q.positions[0].gt(150.0)), [(a, ["/imu", "/joints"])], None),
     ])
 
@@ -223,6 +225,7 @@ def test_response_follow_up(client: m.MosaicoClient, data: dict[str, Any]) -> No
     assert again == response
     (topic,) = response[0].topics
     assert (topic.locator, topic.ontology_tag) == (f"{a}/joints", "RobotJoint")
+    assert (topic.sequence_name, topic.name) == (a, "/joints")
 
 
 def test_sdk_builders_live(client: m.MosaicoClient, data: dict[str, Any]) -> None:
@@ -252,3 +255,107 @@ def test_server_refusals(client: m.MosaicoClient, sdk: Any, data: dict[str, Any]
             client.query(*mismatch(m))
     else:
         assert shape(client.query(*mismatch(m))) == theirs
+
+
+@pytest.mark.parametrize(
+    ("values", "found"),
+    [
+        ([1.0, 2.0, 4.0], True),
+        ([3.0, 4.0, 5.0], True),
+        ([3.0, 3.0, 5.0], True),
+        ([3.0, 3.0, 3.0], False),
+        ([1.0, 3.0, 3.0], True),
+        ([4.0, 5.0, 6.0], True),
+    ],
+    ids=list("ABCDEF"),
+)
+def test_neq_one_chunk(client: m.MosaicoClient, sdk: Any, name: str, values: list[float], found: bool) -> None:
+    rows = imu_rows(0, len(values))
+    for row, value in zip(rows, values):
+        row["acceleration"]["x"] = value  # type: ignore[index]
+    with client.sequence_create(name, {}) as seq:
+        seq.topic_create("/imu", {}, IMU).push_batch(
+            timestamps(0, len(values)), pa.RecordBatch.from_pylist(rows, schema=PAYLOAD)
+        )
+    build: Build = lambda A: (A.QuerySequence().with_name(name), A.QueryOntologyCatalog(IMU.Q.acceleration.x.neq(3.0)))
+    check(client, sdk, [("neq", build, [(name, ["/imu"])] if found else [], None)])
+
+
+def test_cluster_unfinalized(client: m.MosaicoClient, name: str) -> None:
+    build = lambda: (m.QuerySequence().with_name(name), m.QueryOntologyCatalog(IMU.Q.acceleration.x.geq(0.0)))
+    with client.sequence_create(name, {}) as seq:
+        writer = seq.topic_create("/imu", {}, IMU)
+        writer.push_batch(timestamps(0, 10), pa.RecordBatch.from_pylist(imu_rows(0, 10), schema=PAYLOAD))
+        writer.flush()
+        deadline = time.monotonic() + 10
+        while client.topic_handler(name, "/imu", ontology_type=IMU).msg_count != 10:
+            assert time.monotonic() < deadline
+            time.sleep(0.1)
+        (item,) = list(client.query(*build()))
+        (imu,) = item.topics
+        calls: list[Callable[[], object]] = [partial(imu.clusterize, 0), item.clusterize_all, item.intersect]
+        for call in calls:
+            with pytest.raises(m.InvalidArgumentError, match="still being written"):
+                call()
+    assert spans(imu.clusterize(0)) == [(ts(0), ts(9))]
+    assert {topic: spans(c) for topic, c in item.clusterize_all().items()} == {"/imu": [(ts(0), ts(9))]}
+    assert spans(item.intersect()) == [(ts(0), ts(9))]
+
+
+def test_finalized_remembered(proxy: Proxy, data: dict[str, Any]) -> None:
+    a = data["a"]
+    scope = lambda: (m.QuerySequence().with_name(a), m.QueryOntologyCatalog(IMU.Q.acceleration.x.outside(10.0, 20.0)))
+    with m.MosaicoClient.connect("127.0.0.1", proxy.port, timeout=3) as c:
+
+        def sent(call: Callable[[], object]) -> int:
+            before = sum(proxy.upstream)
+            call()
+            return sum(proxy.upstream) - before
+
+        fresh = [topics(c.query(*scope()))[f"{a}/imu"] for _ in range(4)]
+        fresh[0].clusterize(STEP_NS)
+        checked = min(sent(partial(topic.clusterize, STEP_NS)) for topic in fresh[1:])
+        remembered = max(sent(partial(fresh[1].clusterize, STEP_NS)) for _ in range(3))
+        assert remembered < checked
+        assert fresh[1].clusterize(STEP_NS) == fresh[2].clusterize(STEP_NS)
+
+
+def test_query_timeouts(proxy: Proxy, data: dict[str, Any]) -> None:
+    a = data["a"]
+    build = lambda: (
+        m.QuerySequence().with_name(a),
+        m.QueryOntologyCatalog(IMU.Q.acceleration.x.outside(10.0, 20.0), RobotJoint.Q.positions[0].gt(5.0)),
+    )
+    with m.MosaicoClient.connect("127.0.0.1", proxy.port, timeout=3) as c:
+        (item,) = list(c.query(*build()))
+        proxy.reply_delay = 1.0
+        calls: list[tuple[str, Callable[[], object]]] = [
+            ("query timed out after 0.2 s", lambda: c.query(*build(), timeout=0.2)),
+            ("clusterize of topic", lambda: item.topics[0].clusterize(timeout=0.2)),
+            ("clusterize_all timed out", lambda: item.clusterize_all(timeout=0.2)),
+            ("intersect timed out", lambda: item.intersect(timeout=0.2)),
+        ]
+        for text, call in calls:
+            started = time.monotonic()
+            with pytest.raises(m.QueryTimeoutError, match=text):
+                call()
+            assert time.monotonic() - started < 0.9, text
+        proxy.reply_delay = 0.0
+        assert shape(c.query(*build())) == [(a, ["/imu", "/joints"])]
+        assert spans(item.intersect(override_clustering_dt_ns=STEP_NS)) == [(ts(6), ts(9)), (ts(21), ts(N - 1))]
+
+
+def test_closed_client(data: dict[str, Any]) -> None:
+    a = data["a"]
+    c = m.MosaicoClient.connect("localhost", PORT, timeout=3)
+    (item,) = list(c.query(m.QuerySequence().with_name(a)))
+    c.close()
+    calls: list[Callable[[], object]] = [
+        lambda: c.query(m.QuerySequence().with_name(a)),
+        partial(item.topics[0].clusterize, 0),
+        item.clusterize_all,
+        item.intersect,
+    ]
+    for call in calls:
+        with pytest.raises(m.StreamClosedError):
+            call()

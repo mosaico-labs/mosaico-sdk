@@ -1,11 +1,25 @@
 import enum
 import random
+from types import MappingProxyType
 from typing import Any, cast
 
 import mosaicolabs.bridges.ros.data_ontology  # noqa: F401
 import pyarrow as pa
 import pytest
-from mosaicolabs import GPS, IMU, CameraInfo, Header, Message, MosaicoField, Serializable, Unmodeled
+from mosaicolabs import (
+    GPS,
+    IMU,
+    CameraInfo,
+    Header,
+    Message,
+    MosaicoField,
+    Quaternion,
+    Serializable,
+    SerializationFormat,
+    Time,
+    Unmodeled,
+    Vector3d,
+)
 from mosaicolabs.bridges.ros.data_ontology import FrameTransform, PointCloud2
 from mosaicolabs.models.core.helpers import resolve_ontology_class
 from pydantic import ValidationError
@@ -55,9 +69,15 @@ class UnknownFormat(FakeCore):
         pass
 
 
-def read(ontology: type[Serializable], rows: list[dict[str, Any]], sparse: bool = False) -> tuple[OntologySpec, pa.RecordBatch, list[Any]]:
+def read(
+    ontology: type[Serializable], rows: list[dict[str, Any]], sparse: bool = False, served: bool = False
+) -> tuple[OntologySpec, pa.RecordBatch, list[Any]]:
     spec = spec_for(ontology)
     batch = pa.RecordBatch.from_pylist([{"timestamp_ns": i, **r} for i, r in enumerate(rows)], schema=wire_schema(ontology))
+    if served:
+        target = served_schema(ontology)
+        cols = [c if c.type == f.type else c.cast(f.type) for c, f in zip(batch.columns, target)]
+        batch = pa.RecordBatch.from_arrays(cols, schema=target)
     usage = Usage()
     if sparse:
         usage.start(len(rows))
@@ -78,6 +98,8 @@ def random_value(rng: random.Random, field: pa.Field, null_p: float, empty_p: fl
         if rng.random() < empty_p:
             return {f.name: None for f in t}
         return {f.name: random_value(rng, f, null_p, empty_p) for f in t}
+    if isinstance(t, pa.MapType):
+        return [(f"k{j}", random_value(rng, t.item_field, 0.0, 0.0)) for j in range(rng.randint(1, 2))]
     if isinstance(t, pa.FixedSizeListType):
         return [random_value(rng, t.value_field, null_p, empty_p) for _ in range(t.list_size)]
     if isinstance(t, pa.ListType):
@@ -107,10 +129,22 @@ def same_view(view: Any, obj: Any) -> None:
             for a, b in zip(v, o):
                 if isinstance(a, _View):
                     same_view(a, b)
+                elif isinstance(a, tuple):
+                    assert list(a) == b, name
                 else:
-                    assert (list(a) if isinstance(a, tuple) else a) == b, name
+                    same_leaf(a, b, name)
         else:
-            assert v == o, name
+            same_leaf(v, o, name)
+
+
+def same_leaf(view: Any, obj: Any, name: str) -> None:
+    if isinstance(view, MappingProxyType):
+        assert type(obj) is dict and view.keys() == obj.keys(), name
+        for key in view:
+            same_leaf(view[key], obj[key], f"{name}[{key}]")
+        return
+    assert view == obj, name
+    assert type(view) is type(obj), (name, type(view), type(obj))
 
 
 def outcome(call: Any) -> tuple[Any, BaseException | None]:
@@ -132,8 +166,8 @@ def test_registered_sweep() -> None:
             {f.name: random_value(rng, f, 0.3 if k % 2 else 0.05, 0.15 if k % 2 else 0.0) for f in struct}
             for k in range(80)
         ]
-        for sparse in (False, True):
-            spec, batch, views = read(ontology, rows, sparse)
+        for sparse, served in ((False, False), (True, False), (False, True)):
+            spec, batch, views = read(ontology, rows, sparse, served)
             for i in range(19 if sparse else len(rows)):
                 expected, theirs = outcome(lambda: today(ontology, batch, i))
                 got, ours = outcome(lambda: spec.build(views[i]))
@@ -150,7 +184,7 @@ def test_registered_sweep() -> None:
                 else:
                     assert isinstance(theirs, ValidationError), theirs
                     assert isinstance(ours, (m.SchemaError, ValidationError)), (ontology.__name__, i, got)
-    assert same > 2000
+    assert same > 3000
 
 
 def test_empty_structs() -> None:
@@ -290,6 +324,26 @@ def test_unmodeled_views() -> None:
         blank.label
 
 
+def test_imu_extra_fields() -> None:
+    base = IMU.__msco_pyarrow_struct__
+    header = base.field("header")
+    nested = header.with_type(pa.struct([*header.type, pa.field("seq", pa.int32())]))
+    payloads = [
+        pa.struct([*base, pa.field("temperature", pa.float64())]),
+        pa.struct([nested if f.name == "header" else f for f in base]),
+    ]
+    for payload in payloads:
+        schema = pa.schema([*Message.__msco_pyarrow_struct__, *payload])
+        spec = open_topic(lambda: FakeCore("IMU"), IMU)._reader(schema).spec  # pyright: ignore[reportArgumentType]
+        variant = resolve_ontology_class(ontology_tag="IMU", schema=payload, serialization_format=SerializationFormat.Default)
+        assert spec.ontology is variant and issubclass(variant, Unmodeled)
+        handler = open_topic(lambda: FakeCore("IMU"), IMU)  # pyright: ignore[reportArgumentType]
+        handler._reader(schema)
+        assert handler.ontology_type is variant
+    plain = open_topic(lambda: FakeCore("IMU"), IMU)._reader(wire_schema(IMU)).spec  # pyright: ignore[reportArgumentType]
+    assert plain.ontology is IMU
+
+
 def test_unmodeled_rules() -> None:
     with pytest.raises(m.OntologyMismatchError, match="pass ontology_type=GPS"):
         open_topic(lambda: FakeCore("GPS"), Unmodeled)  # pyright: ignore[reportArgumentType]
@@ -306,6 +360,13 @@ def test_unmodeled_rules() -> None:
     assert handler._reader(pa.schema([])).spec.ontology is resolved
 
 
+def test_open_any_class() -> None:
+    gps = open_topic(lambda: FakeCore("GPS"), Serializable)  # pyright: ignore[reportArgumentType]
+    assert gps.ontology_type is GPS and repr(gps) == "TopicHandler('seq', '/topic', GPS)"
+    other = open_topic(lambda: FakeCore("TestOtherTag"), Serializable)  # pyright: ignore[reportArgumentType]
+    assert repr(other) == "TopicHandler('seq', '/topic', Unmodeled)" and other.ontology_type is Unmodeled
+
+
 def test_schema_drift() -> None:
     handler = TopicHandler(FakeCore("GPS"), GPS)  # pyright: ignore[reportArgumentType]
     assert handler._reader(wire_schema(GPS)).spec.ontology is GPS
@@ -314,10 +375,21 @@ def test_schema_drift() -> None:
     reader = handler._reader(pa.schema([pa.field("timestamp_ns", pa.int64(), nullable=False), *drift]))
     variant = reader.spec.ontology
     assert variant is not GPS and issubclass(variant, Unmodeled) and reader.spec.tag == "GPS"
-    assert handler.ontology_type is GPS
+    assert handler.ontology_type is variant
     imu = TopicHandler(FakeCore("IMU"), IMU)  # pyright: ignore[reportArgumentType]
     with pytest.raises(m.SchemaError, match="does not match IMU"):
         imu._reader(pa.schema([pa.field("timestamp_ns", pa.int64(), nullable=False), *drift]))
+    assert imu.ontology_type is IMU
+
+
+def test_missing_field_by_name() -> None:
+    payload = pa.struct([f for f in IMU.__msco_pyarrow_struct__ if f.name != "acceleration"])
+    schema = pa.schema([*Message.__msco_pyarrow_struct__, *payload])
+    handler = open_topic(lambda: FakeCore("IMU"), Serializable)  # pyright: ignore[reportArgumentType]
+    variant = handler._reader(schema).spec.ontology
+    expected = resolve_ontology_class(ontology_tag="IMU", schema=payload, serialization_format=SerializationFormat.Default)
+    assert variant is expected and issubclass(variant, Unmodeled)
+    assert handler.ontology_type is variant
 
 
 class BytesOnly(Serializable):
@@ -349,6 +421,42 @@ def test_duplicate_map_keys() -> None:
         with pytest.raises(KeyError):
             views[1].tags
         assert views[1].n == 1 and views[2].tags == {"a": 2}
+
+
+class Gauges(Serializable):
+    values: dict[str, float] = MosaicoField(description="Readings by name.")
+    tags: dict[str, str | None] | None = MosaicoField(default=None, description="Labels.")
+
+
+def test_empty_maps_kept() -> None:
+    rows = [{"values": [], "tags": []}, {"values": [("a", 1.0)], "tags": [("k", None)]}] * 10
+    for sparse in (False, True):
+        spec, _, views = read(Gauges, rows, sparse)
+        first, second = (cast(Gauges, spec.build(view)) for view in views[:2])
+        assert first.values == {} and first.tags == {}
+        assert second.values == {"a": 1.0} and second.tags == {"k": None}
+    maps = resolve_ontology_class(ontology_tag="TestEmptyMaps", schema=pa.struct([pa.field("tags", pa.map_(pa.string(), pa.int64()))]))
+    spec, _, (view,) = read(maps, [{"tags": []}])
+    assert cast(Unmodeled, spec.build(view)).raw_data["tags"] == {}
+
+
+def test_hand_views_top_level() -> None:
+    cases: list[tuple[type[Serializable], type[Any], Serializable]] = [
+        (Time, m.TimeView, Time(seconds=3, nanoseconds=7)),
+        (Header, m.HeaderView, Header(timestamp=Time(seconds=1, nanoseconds=2), frame_id="f", sample_counter=4)),
+        (Vector3d, m.Vector3dView, Vector3d(x=1.0, y=2.0, z=3.0)),
+        (Quaternion, m.QuaternionView, Quaternion(x=0.0, y=0.0, z=0.0, w=1.0)),
+    ]
+    for ontology, hand, obj in cases:
+        for sparse in (False, True):
+            spec, _, views = read(ontology, [obj.model_dump()] * 12, sparse)
+            assert type(views[0]) is hand, ontology
+            assert spec.build(views[0]) == obj and spec.build(views[1]) == obj
+    spec, _, (view,) = read(Time, [{"seconds": 3, "nanoseconds": 7}])
+    time = Time(seconds=3, nanoseconds=7)
+    stamp = cast(Any, view)
+    assert stamp.to_float() == time.to_float() and stamp.to_datetime() == time.to_datetime()
+    assert stamp.to_nanoseconds() == time.to_nanoseconds() and stamp.to_milliseconds() == time.to_milliseconds()
 
 
 def test_read_only_values() -> None:

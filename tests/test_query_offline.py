@@ -131,6 +131,10 @@ def test_unknown_operator() -> None:
         ACC_X.badaggr()  # type: ignore[attr-defined]
     with pytest.raises(AttributeError, match="has no operator 'like'"):
         QuerySequence().with_user_metadata("k", like="x")
+    with pytest.raises(m.InvalidArgumentError, match="unknown query operator 'in_'"):
+        m.QueryExpression("IMU.acceleration.x", "in_", [1.0])
+    with pytest.raises(m.InvalidArgumentError, match="unknown aggregator 'avg'"):
+        m.QueryExpression("IMU.acceleration.x", "gt", 1.0, "avg")
 
 
 def test_metadata_operators() -> None:
@@ -216,8 +220,7 @@ def test_request_rewrites(client: m.MosaicoClient, server: FakeServer) -> None:
     assert sent.topic.name.value.text == "/cam*"
     assert list(sent.topic.user_metadata["robot.id"].value.integer_array.values) == [1, 2]
     neq, strict, aggregated = sent.ontology.predicates
-    assert neq.condition.op == query_pb2.OPERATOR_OUTSIDE
-    assert list(neq.condition.value.float_array.values) == [1.5, 1.5]
+    assert (neq.condition.op, neq.condition.value.float) == (query_pb2.OPERATOR_NE, 1.5)
     assert (strict.condition.op, strict.condition.value.integer) == (query_pb2.OPERATOR_GE, 8)
     assert aggregated.aggregator == query_pb2.AGGREGATOR_MAX
 
@@ -300,6 +303,23 @@ def test_clusterize_refused(client: m.MosaicoClient, server: FakeServer) -> None
     with pytest.raises(TypeError, match="timestamp_range must be a TimestampRange"):
         result[0].topics[1].clusterize(0, (1, 2))  # type: ignore[arg-type]
     assert server.bodies("topic_filter_clusterize") == []
+
+
+def test_cluster_unfinalized(client: m.MosaicoClient, server: FakeServer) -> None:
+    item = response(client, server)[0]
+    server.reply("topic_filter_clusterize", fixed(cluster_body(0, 1, 2)))
+    server.reply("topic_filter_intersect", fixed(cluster_body(0, 1, 2)))
+    server.writing.add("run/imu")
+    imu, imu2 = (next(t for t in item.topics if t.name == name) for name in ("/imu", "/imu2"))
+    still = "topic 'run/imu' is still being written"
+    with pytest.raises(m.InvalidArgumentError, match=still):
+        imu.clusterize()
+    with pytest.raises(m.InvalidArgumentError, match=still):
+        item.clusterize_all()
+    with pytest.raises(m.InvalidArgumentError, match=still):
+        imu2.intersect(imu)
+    assert server.bodies("topic_filter_clusterize") == server.bodies("topic_filter_intersect") == []
+    assert imu2.clusterize() == [TopicCluster(id=0, timerange=TimestampRange(start=1, end=2))]
 
 
 def test_clusterize_all_map(client: m.MosaicoClient, server: FakeServer) -> None:

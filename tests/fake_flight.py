@@ -3,8 +3,9 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 
+import pyarrow as pa
 import pyarrow.flight as fl
-from mosaicolabs.proto.v1 import requests_pb2, responses_pb2, time_pb2
+from mosaicolabs.proto.v1 import flight_pb2, requests_pb2, responses_pb2, time_pb2
 
 Reply = Callable[[bytes], Iterable[bytes]]
 
@@ -59,6 +60,8 @@ class FakeServer(fl.FlightServerBase):
         super().__init__("grpc://127.0.0.1:0")
         self.calls: list[tuple[str, bytes]] = []
         self.replies: dict[str, Reply] = {}
+        self.writing: set[str] = set()
+        self.sequences: dict[str, list[bytes]] = {}
         self.lock = threading.Lock()
 
     def reply(self, action: str, reply: Reply) -> None:
@@ -68,6 +71,27 @@ class FakeServer(fl.FlightServerBase):
     def bodies(self, action: str) -> list[bytes]:
         with self.lock:
             return [body for name, body in self.calls if name == action]
+
+    def get_flight_info(self, context: Any, descriptor: fl.FlightDescriptor) -> fl.FlightInfo:
+        locator = flight_pb2.GetFlightInfoCmd.FromString(descriptor.command or b"").locator
+        with self.lock:
+            writing = locator in self.writing
+            topics = self.sequences.get(locator)
+        if topics is not None:
+            sequence = flight_pb2.SequenceAppMetadata(created_at_ns=1, locator=locator).SerializeToString()
+            endpoints = [fl.FlightEndpoint(b"", [], app_metadata=meta) for meta in topics]
+            return fl.FlightInfo(pa.schema([]), descriptor, endpoints, 0, 0, app_metadata=sequence)
+        meta = flight_pb2.TopicAppMetadata(
+            created_at_ns=1,
+            locked=not writing,
+            locator=locator,
+            ontology_tag="IMU",
+            data_info=flight_pb2.TopicAppMetadataDataInfo(total_row_count=1, total_chunks_count=1),
+        )
+        if not writing:
+            meta.completed_at_ns = 2
+        endpoint = fl.FlightEndpoint(locator.encode(), [], app_metadata=meta.SerializeToString())
+        return fl.FlightInfo(pa.schema([]), descriptor, [endpoint], 1, 0)
 
     def do_action(self, context: Any, action: fl.Action) -> Iterator[bytes]:
         name = action.type
@@ -80,6 +104,18 @@ class FakeServer(fl.FlightServerBase):
         if reply is None:
             raise fl.FlightServerError(f"no reply for '{name}'")
         return iter(list(reply(body)))
+
+
+def topic_meta(locator: str, user_metadata: bytes = b"") -> bytes:
+    return flight_pb2.TopicAppMetadata(
+        created_at_ns=1,
+        completed_at_ns=2,
+        locked=True,
+        locator=locator,
+        ontology_tag="IMU",
+        user_metadata=user_metadata,
+        data_info=flight_pb2.TopicAppMetadataDataInfo(total_row_count=1, total_chunks_count=1),
+    ).SerializeToString()
 
 
 def hang(seconds: float, then: Iterable[bytes] = ()) -> Reply:

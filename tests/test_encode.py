@@ -285,3 +285,26 @@ def test_unsupported_types() -> None:
     schema = pa.schema([pa.field("timestamp_ns", pa.int64(), False), pa.field("tags", pa.map_(pa.string(), pa.int64()))])
     with pytest.raises(m.InvalidArgumentError, match="do not support"):
         encode(schema, [{"tags": {"a": 1}}])
+
+
+class InterruptedExport:
+    def __arrow_c_array__(self, requested_schema: object = None) -> tuple[object, object]:
+        raise KeyboardInterrupt
+
+
+def test_interrupt_import() -> None:
+    with pytest.raises(KeyboardInterrupt):
+        _core.decode_png_batch(InterruptedExport())
+    with pytest.raises(m.InvalidArgumentError, match="expected an Arrow record batch"):
+        _core.decode_png_batch(object())
+
+
+def test_int_arguments() -> None:
+    with pytest.raises(m.InvalidArgumentError, match="stride must be between 0 and 4294967295, not -1"):
+        m.encode_png(b"", 0, -1)
+    with pytest.raises(m.InvalidArgumentError, match="'height' must be an int64"):
+        m.encode_png(b"", 2**64, 0)
+    with pytest.raises(m.InvalidArgumentError, match="'read_window_size' must be an int64"):
+        m.MosaicoClient.connect("127.0.0.1", 1, read_window_size=2**63)
+    with pytest.raises(m.InvalidArgumentError, match="'max_streams_per_connection' must be an int64"):
+        m.MosaicoClient.connect("127.0.0.1", 1, max_streams_per_connection="8")  # pyright: ignore[reportArgumentType]

@@ -143,21 +143,10 @@ def expected(predicate: query_pb2.OntologyPredicate) -> query_pb2.OntologyPredic
         return result
     if result.field.split(".", 1)[1] == "timestamp_ns":
         to_integer(condition.value)
-        kind = condition.value.WhichOneof("kind")
         if condition.value.HasField("integer") and condition.op in (query_pb2.OPERATOR_GT, query_pb2.OPERATOR_LT):
             step = 1 if condition.op == query_pb2.OPERATOR_GT else -1
             condition.op = query_pb2.OPERATOR_GE if step == 1 else query_pb2.OPERATOR_LE
             condition.value.integer += step
-    if condition.op == query_pb2.OPERATOR_NE:
-        if kind == "boolean" and "[!]" not in result.field:
-            flipped = not condition.value.boolean
-            condition.op = query_pb2.OPERATOR_EQ
-            condition.value.boolean = flipped
-        elif kind in ("integer", "text") or (kind == "float" and condition.value.float == condition.value.float):
-            single = getattr(condition.value, kind)
-            condition.op = query_pb2.OPERATOR_OUTSIDE
-            array = getattr(condition.value, f"{kind}_array")
-            array.values[:] = [single, single]
     return result
 
 
@@ -212,7 +201,7 @@ def test_sdk_builders(client: m.MosaicoClient, server: FakeServer) -> None:
         assert sent(client, server, Query(*sdk_parts_)) == ours
         assert sent(client, server, ours_parts[0], *sdk_parts_[1:]) == ours
     first = sent(client, server, *sdk_parts(sdk)[0])
-    assert first.ontology.predicates[0].condition.op == query_pb2.OPERATOR_OUTSIDE
+    assert first.ontology.predicates[0].condition.op == query_pb2.OPERATOR_NE
 
 
 def test_sdk_metadata(client: m.MosaicoClient, server: FakeServer) -> None:
