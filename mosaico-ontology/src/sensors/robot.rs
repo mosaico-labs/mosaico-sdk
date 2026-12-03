@@ -41,7 +41,7 @@ impl<'a> RobotJointView<'a> {
         Some(HeaderView::new(columns, self.row))
     }
 
-    pub fn names(&self) -> Result<Vec<&'a str>> {
+    pub fn names(&self) -> Result<impl ExactSizeIterator<Item = &'a str> + Clone + 'a> {
         self.columns.names.get(self.row)
     }
 
@@ -60,7 +60,7 @@ impl<'a> RobotJointView<'a> {
     pub fn to_model(&self) -> Result<RobotJoint> {
         Ok(RobotJoint {
             header: self.header().map(|h| h.to_model()).transpose()?,
-            names: self.names()?.into_iter().map(str::to_owned).collect(),
+            names: self.names()?.map(str::to_owned).collect(),
             positions: self.positions()?.to_vec(),
             velocities: self.velocities()?.to_vec(),
             efforts: self.efforts()?.to_vec(),
@@ -93,24 +93,13 @@ impl Ontology for RobotJoint {
     }
 }
 
+#[derive(Default)]
 pub struct RobotJointBuilder {
     header: OptionalHeader,
     names: ListBuilder<StringBuilder>,
     positions: ListBuilder<Float64Builder>,
     velocities: ListBuilder<Float64Builder>,
     efforts: ListBuilder<Float64Builder>,
-}
-
-impl Default for RobotJointBuilder {
-    fn default() -> Self {
-        Self {
-            header: OptionalHeader::default(),
-            names: ListBuilder::new(StringBuilder::new()),
-            positions: ListBuilder::new(Float64Builder::new()),
-            velocities: ListBuilder::new(Float64Builder::new()),
-            efforts: ListBuilder::new(Float64Builder::new()),
-        }
-    }
 }
 
 impl RecordBuilder<RobotJoint> for RobotJointBuilder {

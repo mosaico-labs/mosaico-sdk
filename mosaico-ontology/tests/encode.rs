@@ -1,9 +1,11 @@
 use std::sync::Arc;
 
-use arrow_array::RecordBatch;
+use arrow_array::cast::AsArray;
+use arrow_array::{ArrayRef, BinaryViewArray, RecordBatch, StringViewArray};
+use arrow_schema::{DataType, Field, Schema};
 use mosaico_core::{Encode, Format, Ontology, RecordBuilder, Result, record_schema};
 use mosaico_ontology::{
-    Acceleration, BatteryState, CameraInfo, CompressedImage, FrameTransform, Header, Image,
+    Acceleration, BatteryState, Bytes, CameraInfo, CompressedImage, FrameTransform, Header, Image,
     ImageFormat, Imu, MotionState, Pose, Quaternion, RobotJoint, Roi, StringData, Time, Transform,
     Vector2d, Vector3d, Velocity,
 };
@@ -18,11 +20,44 @@ fn round_trip<T: Encode + std::fmt::Debug + PartialEq>(values: &[T]) -> Result<(
     let payload = Arc::new(schema.project(&payload).unwrap());
     let batch = RecordBatch::try_new(payload, builder.finish()).unwrap();
     assert_eq!(batch.num_rows(), values.len());
-    let read = T::columns(&batch)?;
+    same_rows(&batch, values)?;
+    for start in 1..values.len() {
+        same_rows(&batch.slice(start, values.len() - start), &values[start..])?;
+    }
+    same_rows(&as_views(&batch), values)
+}
+
+fn same_rows<T: Encode + std::fmt::Debug + PartialEq>(
+    batch: &RecordBatch,
+    values: &[T],
+) -> Result<()> {
+    let read = T::columns(batch)?;
     for (row, value) in values.iter().enumerate() {
         assert_eq!(&T::from_view(&T::view(&read, row))?, value);
     }
     Ok(())
+}
+
+fn as_views(batch: &RecordBatch) -> RecordBatch {
+    let (fields, columns): (Vec<Field>, Vec<ArrayRef>) = batch
+        .schema()
+        .fields()
+        .iter()
+        .zip(batch.columns())
+        .map(|(field, column)| {
+            let column: ArrayRef = match field.data_type() {
+                DataType::Utf8 => Arc::new(StringViewArray::from_iter(column.as_string::<i32>())),
+                DataType::Binary => Arc::new(BinaryViewArray::from_iter(column.as_binary::<i32>())),
+                _ => column.clone(),
+            };
+            let field = field
+                .as_ref()
+                .clone()
+                .with_data_type(column.data_type().clone());
+            (field, column)
+        })
+        .unzip();
+    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
 }
 
 fn header(n: u32) -> Header {
@@ -37,14 +72,7 @@ fn header(n: u32) -> Header {
 }
 
 fn vector(n: f64) -> Vector3d {
-    Vector3d {
-        x: n,
-        y: n + 1.0,
-        z: n + 2.0,
-        covariance: None,
-        covariance_type: None,
-        header: None,
-    }
+    Vector3d::new(n, n + 1.0, n + 2.0)
 }
 
 #[test]
@@ -86,7 +114,7 @@ fn imu_round_trip() -> Result<()> {
 fn image_round_trip() -> Result<()> {
     let image = |n: u8, header| Image {
         header,
-        data: vec![n; n as usize],
+        data: vec![n; n as usize].into(),
         format: ImageFormat::Raw,
         width: n.into(),
         height: 1,
@@ -97,10 +125,23 @@ fn image_round_trip() -> Result<()> {
     round_trip(&[image(1, None), image(2, Some(header(2))), image(0, None)])?;
     let compressed = |n: u8| CompressedImage {
         header: (n > 1).then(|| header(n.into())),
-        data: vec![n; 3],
+        data: vec![n; 3].into(),
         format: ImageFormat::Jpeg,
     };
     round_trip(&[compressed(1), compressed(2)])
+}
+
+#[test]
+fn image_shares_payload() -> Result<()> {
+    let payload = Bytes::from(vec![9u8; 64]);
+    let image = CompressedImage {
+        header: None,
+        data: payload.clone(),
+        format: ImageFormat::Png,
+    };
+    let copy = image.clone();
+    assert_eq!(copy.data.as_ptr(), payload.as_ptr());
+    round_trip(&[image, copy])
 }
 
 #[test]
@@ -123,24 +164,13 @@ fn record_schema_timestamp_first() {
 }
 
 fn quaternion() -> Quaternion {
-    Quaternion {
-        x: 0.0,
-        y: 0.0,
-        z: 0.0,
-        w: 1.0,
-        covariance: None,
-        covariance_type: None,
-        header: None,
-    }
+    Quaternion::new(0.0, 0.0, 0.0, 1.0)
 }
 
 fn plane(n: f64) -> Vector2d {
     Vector2d {
-        x: n,
-        y: -n,
         covariance: (n > 1.0).then(|| vec![n; 4]),
-        covariance_type: None,
-        header: None,
+        ..Vector2d::new(n, -n)
     }
 }
 
@@ -269,8 +299,7 @@ fn late() -> Option<Header> {
             seconds: 1,
             nanoseconds: 1_000_000_000,
         }),
-        frame_id: None,
-        sample_counter: None,
+        ..Header::default()
     })
 }
 
@@ -282,13 +311,7 @@ fn rejected<T: Encode>(value: &T) -> String {
 
 #[test]
 fn check_like_python() {
-    let empty = Velocity {
-        linear: None,
-        angular: None,
-        covariance: None,
-        covariance_type: None,
-        header: None,
-    };
+    let empty = Velocity::default();
     let state = MotionState {
         header: Some(header(1)),
         pose: Pose {
@@ -312,15 +335,12 @@ fn check_like_python() {
         velocity: empty.clone(),
         ..state.clone()
     };
-    assert!(rejected(&still).contains("'linear' or 'angular'"));
+    assert_eq!(
+        rejected(&still),
+        "field 'velocity': Velocity must have 'linear' or 'angular'"
+    );
     let empty_acceleration = MotionState {
-        acceleration: Some(Acceleration {
-            linear: None,
-            angular: None,
-            covariance: None,
-            covariance_type: None,
-            header: None,
-        }),
+        acceleration: Some(Acceleration::default()),
         ..state.clone()
     };
     assert!(rejected(&empty_acceleration).contains("'linear' or 'angular'"));
@@ -337,7 +357,7 @@ fn check_like_python() {
             header: late(),
             ..imu.clone()
         })
-        .contains("nanoseconds")
+        .starts_with("field 'header.timestamp.nanoseconds' must be")
     );
     let nested = Imu {
         acceleration: Vector3d {
@@ -346,7 +366,7 @@ fn check_like_python() {
         },
         ..imu.clone()
     };
-    assert!(rejected(&nested).contains("nanoseconds"));
+    assert!(rejected(&nested).starts_with("field 'acceleration.header.timestamp.nanoseconds'"));
     let frames = FrameTransform {
         transforms: vec![Transform {
             translation: vector(0.0),
@@ -360,7 +380,10 @@ fn check_like_python() {
             header: None,
         }],
     };
-    assert!(rejected(&frames).contains("nanoseconds"));
+    assert!(
+        rejected(&frames)
+            .starts_with("field 'transforms[0].rotation.header.timestamp.nanoseconds'")
+    );
     let camera = CameraInfo {
         header: None,
         height: 1,
@@ -381,7 +404,7 @@ fn check_like_python() {
             do_rectify: None,
         }),
     };
-    assert!(rejected(&camera).contains("nanoseconds"));
+    assert!(rejected(&camera).starts_with("field 'roi.offset.header.timestamp.nanoseconds'"));
     let edge = Header {
         timestamp: Some(Time {
             seconds: 0,

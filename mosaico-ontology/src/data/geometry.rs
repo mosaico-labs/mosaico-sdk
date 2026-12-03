@@ -10,6 +10,7 @@ use crate::arrow::build::{Nested, StructBuilder, append_list, list_field, struct
 use crate::arrow::columns::{
     Optional, OptionalF64List, OptionalString, OptionalStruct, Required, RequiredStruct,
 };
+use crate::data::at;
 use crate::data::header::{
     Header, HeaderColumns, HeaderView, OptionalHeader, check_header, header_field, header_size,
 };
@@ -33,6 +34,33 @@ pub struct Quaternion {
     pub covariance: Option<Vec<f64>>,
     pub covariance_type: Option<i16>,
     pub header: Option<Header>,
+}
+
+impl Vector3d {
+    pub fn new(x: f64, y: f64, z: f64) -> Self {
+        Self {
+            x,
+            y,
+            z,
+            covariance: None,
+            covariance_type: None,
+            header: None,
+        }
+    }
+}
+
+impl Quaternion {
+    pub fn new(x: f64, y: f64, z: f64, w: f64) -> Self {
+        Self {
+            x,
+            y,
+            z,
+            w,
+            covariance: None,
+            covariance_type: None,
+            header: None,
+        }
+    }
 }
 
 pub(crate) struct Extras {
@@ -230,20 +258,11 @@ impl Quaternion {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct ExtrasBuilder {
     header: OptionalHeader,
     covariance: ListBuilder<Float64Builder>,
     covariance_type: Int16Builder,
-}
-
-impl Default for ExtrasBuilder {
-    fn default() -> Self {
-        Self {
-            header: OptionalHeader::default(),
-            covariance: ListBuilder::new(Float64Builder::new()),
-            covariance_type: Int16Builder::new(),
-        }
-    }
 }
 
 impl ExtrasBuilder {
@@ -361,6 +380,18 @@ pub struct Vector2d {
     pub covariance: Option<Vec<f64>>,
     pub covariance_type: Option<i16>,
     pub header: Option<Header>,
+}
+
+impl Vector2d {
+    pub fn new(x: f64, y: f64) -> Self {
+        Self {
+            x,
+            y,
+            covariance: None,
+            covariance_type: None,
+            header: None,
+        }
+    }
 }
 
 pub type Point3d = Vector3d;
@@ -552,8 +583,8 @@ impl Transform {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        self.translation.check()?;
-        self.rotation.check()?;
+        at("translation", self.translation.check())?;
+        at("rotation", self.rotation.check())?;
         check_header(&self.header)
     }
 }
@@ -673,8 +704,8 @@ impl Pose {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        self.position.check()?;
-        self.orientation.check()?;
+        at("position", self.position.check())?;
+        at("orientation", self.orientation.check())?;
         check_header(&self.header)
     }
 }

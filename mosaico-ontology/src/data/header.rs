@@ -8,9 +8,10 @@ use mosaico_core::Result;
 
 use crate::arrow::build::{Nested, StructBuilder, struct_field};
 use crate::arrow::columns::{Optional, OptionalString, OptionalStruct};
+use crate::data::at;
 use crate::data::time::{Time, TimeBuilder, TimeColumns, TimeView};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Header {
     pub timestamp: Option<Time>,
     pub frame_id: Option<String>,
@@ -72,7 +73,9 @@ impl Header {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        self.timestamp.as_ref().map_or(Ok(()), Time::check)
+        self.timestamp
+            .as_ref()
+            .map_or(Ok(()), |time| at("timestamp", time.check()))
     }
 }
 
@@ -121,5 +124,7 @@ pub(crate) fn header_size(header: &Option<Header>) -> usize {
 }
 
 pub(crate) fn check_header(header: &Option<Header>) -> Result<()> {
-    header.as_ref().map_or(Ok(()), Header::check)
+    header
+        .as_ref()
+        .map_or(Ok(()), |header| at("header", header.check()))
 }

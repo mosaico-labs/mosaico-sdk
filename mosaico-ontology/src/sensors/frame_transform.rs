@@ -4,6 +4,7 @@ use mosaico_core::{Encode, Format, Ontology, RecordBuilder, Result};
 
 use crate::arrow::build::{StructList, struct_list_field};
 use crate::arrow::columns::RequiredStructList;
+use crate::data::at;
 use crate::data::geometry::{Transform, TransformBuilder, TransformColumns, TransformView};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -89,6 +90,8 @@ impl Encode for FrameTransform {
     }
 
     fn check(&self) -> Result<()> {
-        self.transforms.iter().try_for_each(Transform::check)
+        (self.transforms.iter().enumerate()).try_for_each(|(index, transform)| {
+            at(format_args!("transforms[{index}]"), transform.check())
+        })
     }
 }

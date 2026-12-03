@@ -50,7 +50,7 @@ pub fn encode_png(pixels: Pixels<'_>) -> Result<Vec<u8>> {
 pub fn encode_png_column(images: &[Pixels<'_>]) -> Result<BinaryArray> {
     let rows: Vec<_> = images.iter().copied().enumerate().collect();
     let encoded = encode_rows(&rows)?;
-    binary_column(encoded.iter().map(|image| Some(image.as_slice())))
+    binary_column(encoded.iter().map(|image| Some(image.as_slice())), ENCODED)
 }
 
 fn encode_rows(rows: &[(usize, Pixels<'_>)]) -> Result<Vec<Vec<u8>>> {
@@ -63,16 +63,54 @@ fn encode_rows(rows: &[(usize, Pixels<'_>)]) -> Result<Vec<Vec<u8>>> {
     })
 }
 
+const ENCODED: &str = "encoded images are {total} bytes, more than a binary column can hold: push fewer rows at a time";
+const DECODED: &str = "decoded images are {total} bytes, more than a binary column can hold: decode fewer rows at a time";
+
+fn too_large(message: &str, total: usize) -> Error {
+    Error::invalid_argument(message.replace("{total}", &total.to_string()))
+}
+
 fn binary_column<'a>(
     values: impl Iterator<Item = Option<&'a [u8]>> + Clone,
+    message: &str,
 ) -> Result<BinaryArray> {
     let total: usize = values.clone().flatten().map(<[u8]>::len).sum();
     if total > MAX_COLUMN_BYTES {
-        return Err(Error::invalid_argument(format!(
-            "encoded images are {total} bytes, more than a binary column can hold: push fewer rows at a time"
-        )));
+        return Err(too_large(message, total));
     }
     Ok(BinaryArray::from_iter(values))
+}
+
+fn decoded_size(data: &[u8]) -> Result<usize> {
+    let reader = png::Decoder::new(std::io::Cursor::new(data))
+        .read_info()
+        .map_err(decode_failed)?;
+    let info = reader.info();
+    let pixels = (info.width as usize).saturating_mul(info.height as usize);
+    let per_pixel = match (info.color_type, info.bit_depth) {
+        (
+            ColorType::Grayscale | ColorType::Indexed,
+            BitDepth::One | BitDepth::Two | BitDepth::Four,
+        ) => 1,
+        (ColorType::Grayscale, BitDepth::Sixteen) => 2,
+        (ColorType::GrayscaleAlpha | ColorType::Rgba, BitDepth::Sixteen) => 4,
+        (ColorType::Rgb, BitDepth::Sixteen) => 3,
+        (color, _) => color.samples(),
+    };
+    Ok(pixels.saturating_mul(per_pixel))
+}
+
+fn check_decoded(rows: &[(usize, &[u8])]) -> Result<()> {
+    let mut total = 0usize;
+    for (row, data) in rows {
+        let size =
+            decoded_size(data).map_err(|e| Error::invalid_argument(format!("row {row}: {e}")))?;
+        total = total.saturating_add(size);
+    }
+    if total > MAX_COLUMN_BYTES {
+        return Err(too_large(DECODED, total));
+    }
+    Ok(())
 }
 
 const THREADS_VARIABLE: &str = "MOSAICO_PNG_THREADS";
@@ -134,7 +172,7 @@ pub fn encode_png_batch(batch: &RecordBatch) -> Result<RecordBatch> {
     let raw: Vec<usize> = (0..rows)
         .filter(|&row| formats[row] == Some("raw") && !empty(row))
         .collect();
-    if raw.is_empty() {
+    if raw.is_empty() && plain(batch)? {
         return Ok(batch.clone());
     }
     let mut pixels = Vec::with_capacity(raw.len());
@@ -201,10 +239,8 @@ fn as_pillow(data: Vec<u8>, info: &png::OutputInfo) -> Vec<u8> {
         }
         (ColorType::Grayscale, BitDepth::Sixteen) => {
             let mut data = data;
-            if cfg!(target_endian = "little") {
-                for sample in data.as_chunks_mut::<2>().0 {
-                    sample.swap(0, 1);
-                }
+            for sample in data.as_chunks_mut::<2>().0 {
+                sample.swap(0, 1);
             }
             data
         }
@@ -241,8 +277,9 @@ fn unpack(data: &[u8], info: &png::OutputInfo, scale: usize) -> Vec<u8> {
 
 pub fn decode_png_column(images: &[&[u8]]) -> Result<BinaryArray> {
     let rows: Vec<_> = images.iter().copied().enumerate().collect();
+    check_decoded(&rows)?;
     let decoded = decode_rows(&rows)?;
-    binary_column(decoded.iter().map(|image| Some(image.as_slice())))
+    binary_column(decoded.iter().map(|image| Some(image.as_slice())), DECODED)
 }
 
 fn decode_rows(rows: &[(usize, &[u8])]) -> Result<Vec<Vec<u8>>> {
@@ -269,6 +306,7 @@ pub fn decode_png_batches(batches: &[RecordBatch]) -> Result<Vec<RecordBatch>> {
         column(batch, "stride")?;
         let data = binary_values(column(batch, "data")?)?;
         let formats = string_values(column(batch, "format")?)?;
+        let first = rows.len();
         for (row, format) in formats.iter().enumerate() {
             if *format != Some("png") {
                 continue;
@@ -281,6 +319,7 @@ pub fn decode_png_batches(batches: &[RecordBatch]) -> Result<Vec<RecordBatch>> {
             };
             rows.push((offset + row, value));
         }
+        check_decoded(&rows[first..])?;
         offset += batch.num_rows();
         columns.push((data, formats));
     }
@@ -296,9 +335,7 @@ pub fn decode_png_batches(batches: &[RecordBatch]) -> Result<Vec<RecordBatch>> {
             local.push(row - offset);
             values.push(value);
         }
-        let plain = column(batch, "data")?.data_type() == &DataType::Binary
-            && column(batch, "format")?.data_type() == &DataType::Utf8;
-        out.push(match local.is_empty() && plain {
+        out.push(match local.is_empty() && plain(batch)? {
             true => batch.clone(),
             false => replace_rows(batch, data, formats, &local, &values, "raw")?,
         });
@@ -331,7 +368,8 @@ fn replace_rows(
             }
         }
     }
-    let new_data: ArrayRef = Arc::new(binary_column(new_data.iter().copied())?);
+    let message = if format == "png" { ENCODED } else { DECODED };
+    let new_data: ArrayRef = Arc::new(binary_column(new_data.iter().copied(), message)?);
     let new_formats: ArrayRef = Arc::new(StringArray::from(new_formats));
     let schema = batch.schema();
     let mut fields = Vec::with_capacity(schema.fields().len());
@@ -348,6 +386,11 @@ fn replace_rows(
     let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
     RecordBatch::try_new(schema, columns)
         .map_err(|e| Error::invalid_argument(format!("cannot build the image batch: {e}")))
+}
+
+fn plain(batch: &RecordBatch) -> Result<bool> {
+    Ok(column(batch, "data")?.data_type() == &DataType::Binary
+        && column(batch, "format")?.data_type() == &DataType::Utf8)
 }
 
 fn column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a ArrayRef> {
@@ -608,7 +651,7 @@ mod tests {
         );
         assert_eq!(decode_png(&gray_alpha16).unwrap(), [9, 9, 9, 7]);
         let gray16 = encoded(ColorType::Grayscale, BitDepth::Sixteen, 1, &[1, 2]);
-        assert_eq!(decode_png(&gray16).unwrap(), 0x0102u16.to_ne_bytes());
+        assert_eq!(decode_png(&gray16).unwrap(), 0x0102u16.to_le_bytes());
     }
 
     fn crc32(bytes: &[u8]) -> u32 {
@@ -658,6 +701,47 @@ mod tests {
             let e = decode_png(&header_only(width, height, depth, color)).unwrap_err();
             assert_eq!(e.kind(), ErrorKind::InvalidArgument);
             assert!(e.to_string().contains("too large"), "{e}");
+        }
+    }
+
+    #[test]
+    fn decoded_total_checked_first() {
+        let frame = header_only(12000, 12000, 8, 0);
+        let rows: Vec<&[u8]> = vec![frame.as_slice(); 15];
+        let e = decode_png_column(&rows).unwrap_err();
+        assert!(e.to_string().contains("decode fewer rows at a time"), "{e}");
+        let data: ArrayRef = Arc::new(BinaryArray::from_iter_values(rows.iter().copied()));
+        let format: ArrayRef = Arc::new(StringArray::from(vec!["png"; 15]));
+        let size: ArrayRef = Arc::new(arrow_array::Int32Array::from(vec![12000; 15]));
+        let batch = RecordBatch::try_from_iter([
+            ("data", data),
+            ("format", format),
+            ("height", size.clone()),
+            ("stride", size),
+        ])
+        .unwrap();
+        let e = decode_png_batch(&batch).unwrap_err();
+        assert!(e.to_string().contains("decode fewer rows at a time"), "{e}");
+    }
+
+    #[test]
+    fn batch_types_uniform() {
+        let data: ArrayRef = Arc::new(arrow_array::BinaryViewArray::from_iter_values([b"x"]));
+        let format: ArrayRef = Arc::new(arrow_array::StringViewArray::from_iter_values(["jpeg"]));
+        let size: ArrayRef = Arc::new(arrow_array::Int32Array::from(vec![1]));
+        let batch = RecordBatch::try_from_iter([
+            ("data", data),
+            ("format", format),
+            ("height", size.clone()),
+            ("stride", size),
+        ])
+        .unwrap();
+        for out in [
+            encode_png_batch(&batch).unwrap(),
+            decode_png_batch(&batch).unwrap(),
+        ] {
+            assert_eq!(out.column(0).data_type(), &DataType::Binary);
+            assert_eq!(out.column(1).data_type(), &DataType::Utf8);
         }
     }
 

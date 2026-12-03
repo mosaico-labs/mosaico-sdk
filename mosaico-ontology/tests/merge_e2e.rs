@@ -8,13 +8,14 @@ const IMU_ROWS: i64 = 2000;
 const FRAMES: i64 = 40;
 const FRAME_PERIOD: i64 = 50;
 
-async fn client() -> Option<MosaicoClient> {
-    let port = std::env::var("MOSAICO_PORT").ok()?.parse().ok()?;
-    Some(
-        MosaicoClient::connect(ConnectOptions::new("localhost", port))
-            .await
-            .expect("mosaicod reachable on MOSAICO_PORT"),
-    )
+async fn client() -> MosaicoClient {
+    let port = std::env::var("MOSAICO_PORT")
+        .expect("MOSAICO_PORT is not set: e2e tests need mosaicod")
+        .parse()
+        .expect("MOSAICO_PORT is not a port number");
+    MosaicoClient::connect(ConnectOptions::new("localhost", port))
+        .await
+        .expect("mosaicod reachable on MOSAICO_PORT")
 }
 
 fn unique(prefix: &str) -> String {
@@ -48,16 +49,15 @@ fn imu(i: i64) -> Imu {
 fn frame(i: i64) -> CompressedImage {
     CompressedImage {
         header: None,
-        data: vec![i as u8; 30_000],
+        data: vec![i as u8; 30_000].into(),
         format: ImageFormat::Jpeg,
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
 async fn merge_typed_views() {
-    let Some(client) = client().await else {
-        return;
-    };
+    let client = client().await;
     let name = unique("rust_e2e_merge_typed");
     let mut writer = client
         .sequence_create(&name, None, SessionLevelErrorPolicy::Report)
@@ -108,7 +108,7 @@ async fn merge_typed_views() {
                 assert!(row.view::<Imu>().unwrap().is_none());
                 let view = row.view::<CompressedImage>().unwrap().unwrap();
                 let index = i / FRAME_PERIOD;
-                assert_eq!(view.data().unwrap(), frame(index).data.as_slice());
+                assert_eq!(view.data().unwrap(), &frame(index).data[..]);
                 assert_eq!(view.format().unwrap(), ImageFormat::Jpeg);
                 frames += 1;
             }

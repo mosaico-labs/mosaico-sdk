@@ -8,6 +8,7 @@ use mosaico_core::Result;
 
 use crate::arrow::build::{Nested, StructBuilder, struct_field};
 use crate::arrow::columns::{OptionalBool, Required, RequiredStruct};
+use crate::data::at;
 use crate::data::geometry::{Vector2d, Vector2dBuilder, Vector2dColumns, Vector2dView};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,7 +81,7 @@ impl Roi {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        self.offset.check()
+        at("offset", self.offset.check())
     }
 }
 

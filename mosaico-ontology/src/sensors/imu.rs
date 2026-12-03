@@ -4,6 +4,7 @@ use mosaico_core::{Encode, Format, Ontology, RecordBuilder, Result};
 
 use crate::arrow::build::{Nested, struct_field};
 use crate::arrow::columns::{OptionalStruct, RequiredStruct};
+use crate::data::at;
 use crate::data::geometry::{
     Quaternion, QuaternionBuilder, QuaternionColumns, QuaternionView, Vector3d, Vector3dBuilder,
     Vector3dColumns, Vector3dView,
@@ -141,8 +142,10 @@ impl Encode for Imu {
 
     fn check(&self) -> Result<()> {
         check_header(&self.header)?;
-        self.acceleration.check()?;
-        self.angular_velocity.check()?;
-        self.orientation.as_ref().map_or(Ok(()), Quaternion::check)
+        at("acceleration", self.acceleration.check())?;
+        at("angular_velocity", self.angular_velocity.check())?;
+        self.orientation
+            .as_ref()
+            .map_or(Ok(()), |orientation| at("orientation", orientation.check()))
     }
 }

@@ -6,6 +6,7 @@ use arrow_array::builder::{BinaryBuilder, BooleanBuilder, Int32Builder, StringBu
 use arrow_array::types::Int32Type;
 use arrow_array::{ArrayRef, RecordBatch, StructArray};
 use arrow_schema::{DataType, Field, Fields};
+use bytes::Bytes;
 use mosaico_core::{Encode, Error, Format, Ontology, RecordBuilder, Result};
 
 use crate::arrow::columns::{
@@ -40,8 +41,8 @@ impl ImageFormat {
         }
     }
 
-    fn parse(value: &str) -> Result<Self> {
-        Ok(match value {
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value {
             "raw" => Self::Raw,
             "png" => Self::Png,
             "jpeg" => Self::Jpeg,
@@ -49,16 +50,24 @@ impl ImageFormat {
             "tiff" => Self::Tiff,
             "h264" => Self::H264,
             "hevc" => Self::Hevc,
-            _ => return Err(Error::schema(format!("unknown image format '{value}'"))),
+            _ => return None,
         })
     }
+
+    fn read(value: &str) -> Result<Self> {
+        Self::parse(value).ok_or_else(|| Error::schema(unknown(value)))
+    }
+}
+
+fn unknown(value: &str) -> String {
+    format!("unknown image format '{value}'")
 }
 
 impl FromStr for ImageFormat {
     type Err = Error;
 
     fn from_str(value: &str) -> Result<Self> {
-        Self::parse(value)
+        Self::parse(value).ok_or_else(|| Error::invalid_argument(unknown(value)))
     }
 }
 
@@ -71,13 +80,63 @@ impl fmt::Display for ImageFormat {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Image {
     pub header: Option<Header>,
-    pub data: Vec<u8>,
+    pub data: Bytes,
     pub format: ImageFormat,
     pub width: i32,
     pub height: i32,
     pub stride: i32,
     pub encoding: String,
     pub is_bigendian: Option<bool>,
+}
+
+#[cfg(feature = "png")]
+impl Image {
+    pub fn from_linear_pixels(
+        pixels: crate::Pixels<'_>,
+        width: i32,
+        encoding: impl Into<String>,
+        is_bigendian: Option<bool>,
+        format: ImageFormat,
+    ) -> Result<Self> {
+        let size = |name: &str, value: u32| {
+            i32::try_from(value).map_err(|_| {
+                Error::invalid_argument(format!("{name} must be at most {}, not {value}", i32::MAX))
+            })
+        };
+        let height = size("height", pixels.height)?;
+        let stride = size("stride", pixels.stride)?;
+        let empty = pixels.data.is_empty() && (height == 0 || stride == 0);
+        let (data, format) = match format {
+            ImageFormat::Png if empty => (Bytes::new(), ImageFormat::Raw),
+            ImageFormat::Png => (Bytes::from(crate::encode_png(pixels)?), format),
+            ImageFormat::Raw => (Bytes::copy_from_slice(pixels.data), format),
+            other => {
+                return Err(Error::invalid_argument(format!(
+                    "invalid image format '{other}': supported formats are 'png' and 'raw'"
+                )));
+            }
+        };
+        Ok(Self {
+            header: None,
+            data,
+            format,
+            width,
+            height,
+            stride,
+            encoding: encoding.into(),
+            is_bigendian,
+        })
+    }
+
+    pub fn to_linear_pixels(&self) -> Result<Bytes> {
+        match self.format {
+            ImageFormat::Raw => Ok(self.data.clone()),
+            ImageFormat::Png => crate::decode_png(&self.data).map(Bytes::from),
+            other => Err(Error::invalid_argument(format!(
+                "cannot decode a '{other}' image: only 'png' and 'raw' are supported"
+            ))),
+        }
+    }
 }
 
 pub struct ImageColumns {
@@ -108,7 +167,7 @@ impl<'a> ImageView<'a> {
     }
 
     pub fn format(&self) -> Result<ImageFormat> {
-        ImageFormat::parse(self.columns.format.get(self.row)?)
+        ImageFormat::read(self.columns.format.get(self.row)?)
     }
 
     pub fn width(&self) -> Result<i32> {
@@ -134,7 +193,7 @@ impl<'a> ImageView<'a> {
     pub fn to_model(&self) -> Result<Image> {
         Ok(Image {
             header: self.header().map(|h| h.to_model()).transpose()?,
-            data: self.data()?.to_vec(),
+            data: Bytes::copy_from_slice(self.data()?),
             format: self.format()?,
             width: self.width()?,
             height: self.height()?,
@@ -176,7 +235,7 @@ impl Ontology for Image {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompressedImage {
     pub header: Option<Header>,
-    pub data: Vec<u8>,
+    pub data: Bytes,
     pub format: ImageFormat,
 }
 
@@ -203,13 +262,13 @@ impl<'a> CompressedImageView<'a> {
     }
 
     pub fn format(&self) -> Result<ImageFormat> {
-        ImageFormat::parse(self.columns.format.get(self.row)?)
+        ImageFormat::read(self.columns.format.get(self.row)?)
     }
 
     pub fn to_model(&self) -> Result<CompressedImage> {
         Ok(CompressedImage {
             header: self.header().map(|h| h.to_model()).transpose()?,
-            data: self.data()?.to_vec(),
+            data: Bytes::copy_from_slice(self.data()?),
             format: self.format()?,
         })
     }
@@ -358,13 +417,49 @@ mod tests {
 
     use super::*;
 
+    #[cfg(feature = "png")]
+    #[test]
+    fn linear_pixels_round_trip() {
+        let data = [1u8, 2, 3, 4, 5, 6];
+        let pixels = crate::Pixels {
+            data: &data,
+            height: 2,
+            stride: 3,
+        };
+        let image = Image::from_linear_pixels(pixels, 3, "mono8", None, ImageFormat::Png).unwrap();
+        assert_eq!(
+            (image.format, image.height, image.stride),
+            (ImageFormat::Png, 2, 3)
+        );
+        assert_eq!(&image.to_linear_pixels().unwrap()[..], data);
+        let raw = Image::from_linear_pixels(pixels, 3, "mono8", None, ImageFormat::Raw).unwrap();
+        assert_eq!(&raw.data[..], data);
+        let empty = crate::Pixels {
+            data: &[],
+            height: 0,
+            stride: 3,
+        };
+        let empty = Image::from_linear_pixels(empty, 3, "mono8", None, ImageFormat::Png).unwrap();
+        assert_eq!(empty.format, ImageFormat::Raw);
+        let tall = crate::Pixels {
+            data: &[],
+            height: u32::MAX,
+            stride: 0,
+        };
+        let error =
+            Image::from_linear_pixels(tall, 0, "mono8", None, ImageFormat::Raw).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+        let jpeg = Image::from_linear_pixels(pixels, 3, "mono8", None, ImageFormat::Jpeg);
+        assert_eq!(jpeg.unwrap_err().kind(), ErrorKind::InvalidArgument);
+    }
+
     #[test]
     fn format_round_trip() {
         for format in ["raw", "png", "jpeg", "jpg", "tiff", "h264", "hevc"] {
             assert_eq!(ImageFormat::from_str(format).unwrap().as_str(), format);
         }
         let error = ImageFormat::from_str("bogus").unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Schema);
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
         assert!(error.to_string().contains("'bogus'"));
     }
 }

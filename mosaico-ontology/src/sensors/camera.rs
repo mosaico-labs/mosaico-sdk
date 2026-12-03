@@ -14,6 +14,7 @@ use crate::arrow::build::{
 use crate::arrow::columns::{
     OptionalStruct, Required, RequiredFixedList, RequiredList, RequiredString,
 };
+use crate::data::at;
 use crate::data::geometry::{Vector2d, Vector2dBuilder, Vector2dColumns, Vector2dView};
 use crate::data::header::{
     Header, HeaderColumns, HeaderView, OptionalHeader, check_header, header_field, header_size,
@@ -247,7 +248,11 @@ impl Encode for CameraInfo {
 
     fn check(&self) -> Result<()> {
         check_header(&self.header)?;
-        self.binning.as_ref().map_or(Ok(()), Vector2d::check)?;
-        self.roi.as_ref().map_or(Ok(()), Roi::check)
+        self.binning
+            .as_ref()
+            .map_or(Ok(()), |binning| at("binning", binning.check()))?;
+        self.roi
+            .as_ref()
+            .map_or(Ok(()), |roi| at("roi", roi.check()))
     }
 }

@@ -2,6 +2,7 @@ mod arrow;
 mod data;
 mod sensors;
 
+pub use bytes::Bytes;
 pub use data::base_types::{StringData, StringDataBuilder, StringDataView};
 pub use data::geometry::{
     Point3d, Point3dView, Pose, PoseView, Quaternion, QuaternionView, Transform, TransformView,

@@ -186,6 +186,7 @@ impl Ontology for BatteryState {
     }
 }
 
+#[derive(Default)]
 pub struct BatteryStateBuilder {
     header: OptionalHeader,
     voltage: Float32Builder,
@@ -203,29 +204,6 @@ pub struct BatteryStateBuilder {
     serial_number: StringBuilder,
     cell_voltage: ListBuilder<Float32Builder>,
     cell_temperature: ListBuilder<Float32Builder>,
-}
-
-impl Default for BatteryStateBuilder {
-    fn default() -> Self {
-        Self {
-            header: OptionalHeader::default(),
-            voltage: Float32Builder::new(),
-            temperature: Float32Builder::new(),
-            current: Float32Builder::new(),
-            charge: Float32Builder::new(),
-            capacity: Float32Builder::new(),
-            design_capacity: Float32Builder::new(),
-            percentage: Float32Builder::new(),
-            power_supply_status: UInt8Builder::new(),
-            power_supply_health: UInt8Builder::new(),
-            power_supply_technology: UInt8Builder::new(),
-            present: BooleanBuilder::new(),
-            location: StringBuilder::new(),
-            serial_number: StringBuilder::new(),
-            cell_voltage: ListBuilder::new(Float32Builder::new()),
-            cell_temperature: ListBuilder::new(Float32Builder::new()),
-        }
-    }
 }
 
 impl RecordBuilder<BatteryState> for BatteryStateBuilder {

@@ -7,6 +7,7 @@ use arrow_array::{
     GenericListArray, PrimitiveArray, StringArray, StringViewArray, StructArray,
 };
 use arrow_buffer::NullBuffer;
+use arrow_schema::DataType;
 use mosaico_core::{Error, Result};
 
 fn child_path(path: &str, name: &str) -> String {
@@ -23,8 +24,10 @@ fn required_column<'a>(parent: &'a StructArray, name: &str, path: &str) -> Resul
         .ok_or_else(|| Error::schema(format!("missing field {path}")))
 }
 
-fn wrong_type(path: &str) -> Error {
-    Error::schema(format!("field {path} has an unexpected type"))
+fn wrong_type(path: &str, expected: impl std::fmt::Display, found: &DataType) -> Error {
+    Error::schema(format!(
+        "field {path} has an unexpected type: expected {expected}, found {found}"
+    ))
 }
 
 fn null_in(path: &str) -> Error {
@@ -39,9 +42,10 @@ pub(crate) struct Required<T: ArrowPrimitiveType> {
 impl<T: ArrowPrimitiveType> Required<T> {
     pub(crate) fn new(parent: &StructArray, path: &str, name: &str) -> Result<Self> {
         let path = child_path(path, name);
-        let array = required_column(parent, name, &path)?
+        let column = required_column(parent, name, &path)?;
+        let array = column
             .as_primitive_opt::<T>()
-            .ok_or_else(|| wrong_type(&path))?
+            .ok_or_else(|| wrong_type(&path, T::DATA_TYPE, column.data_type()))?
             .clone();
         Ok(Self { array, path })
     }
@@ -65,7 +69,9 @@ impl<T: ArrowPrimitiveType> Optional<T> {
             Some(column) => Some(
                 column
                     .as_primitive_opt::<T>()
-                    .ok_or_else(|| wrong_type(&child_path(path, name)))?
+                    .ok_or_else(|| {
+                        wrong_type(&child_path(path, name), T::DATA_TYPE, column.data_type())
+                    })?
                     .clone(),
             ),
         };
@@ -90,7 +96,7 @@ impl Strings {
         } else if let Some(array) = column.as_string_view_opt() {
             Ok(Self::Utf8View(array.clone()))
         } else {
-            Err(wrong_type(path))
+            Err(wrong_type(path, "Utf8 or Utf8View", column.data_type()))
         }
     }
 
@@ -156,7 +162,11 @@ impl RequiredBinary {
         } else if let Some(array) = column.as_binary_view_opt() {
             Binaries::BinaryView(array.clone())
         } else {
-            return Err(wrong_type(&path));
+            return Err(wrong_type(
+                &path,
+                "Binary or BinaryView",
+                column.data_type(),
+            ));
         };
         Ok(Self { array, path })
     }
@@ -181,7 +191,13 @@ impl OptionalBool {
             Some(column) => Some(
                 column
                     .as_boolean_opt()
-                    .ok_or_else(|| wrong_type(&child_path(path, name)))?
+                    .ok_or_else(|| {
+                        wrong_type(
+                            &child_path(path, name),
+                            DataType::Boolean,
+                            column.data_type(),
+                        )
+                    })?
                     .clone(),
             ),
         };
@@ -213,13 +229,9 @@ struct PrimitiveList<T: ArrowPrimitiveType> {
 
 impl<T: ArrowPrimitiveType> PrimitiveList<T> {
     fn new(column: &ArrayRef, path: &str) -> Result<Self> {
-        let list = column
-            .as_list_opt::<i32>()
-            .ok_or_else(|| wrong_type(path))?;
-        let values = list
-            .values()
-            .as_primitive_opt::<T>()
-            .ok_or_else(|| wrong_type(path))?;
+        let expected = || wrong_type(path, format!("List({})", T::DATA_TYPE), column.data_type());
+        let list = column.as_list_opt::<i32>().ok_or_else(expected)?;
+        let values = list.values().as_primitive_opt::<T>().ok_or_else(expected)?;
         Ok(Self {
             list: list.clone(),
             values: values.clone(),
@@ -289,14 +301,19 @@ pub(crate) struct RequiredFixedList<T: ArrowPrimitiveType, const N: usize> {
 impl<T: ArrowPrimitiveType, const N: usize> RequiredFixedList<T, N> {
     pub(crate) fn new(parent: &StructArray, path: &str, name: &str) -> Result<Self> {
         let path = child_path(path, name);
-        let list = required_column(parent, name, &path)?
+        let column = required_column(parent, name, &path)?;
+        let expected = || {
+            wrong_type(
+                &path,
+                format!("FixedSizeList({N} x {})", T::DATA_TYPE),
+                column.data_type(),
+            )
+        };
+        let list = column
             .as_fixed_size_list_opt()
             .filter(|list| list.value_length() as usize == N)
-            .ok_or_else(|| wrong_type(&path))?;
-        let values = list
-            .values()
-            .as_primitive_opt::<T>()
-            .ok_or_else(|| wrong_type(&path))?;
+            .ok_or_else(expected)?;
+        let values = list.values().as_primitive_opt::<T>().ok_or_else(expected)?;
         Ok(Self {
             list: list.clone(),
             values: values.clone(),
@@ -310,9 +327,9 @@ impl<T: ArrowPrimitiveType, const N: usize> RequiredFixedList<T, N> {
         }
         let start = self.list.value_offset(row) as usize;
         no_null_items(self.values.nulls(), start, start + N, &self.path)?;
-        self.values.values()[start..start + N]
+        Ok(self.values.values()[start..start + N]
             .try_into()
-            .map_err(|_| wrong_type(&self.path))
+            .expect("a row of a fixed size list has N values"))
     }
 }
 
@@ -325,10 +342,10 @@ pub(crate) struct RequiredStringList {
 impl RequiredStringList {
     pub(crate) fn new(parent: &StructArray, path: &str, name: &str) -> Result<Self> {
         let path = child_path(path, name);
-        let list = required_column(parent, name, &path)?
-            .as_list_opt::<i32>()
-            .ok_or_else(|| wrong_type(&path))?;
-        let values = Strings::new(list.values(), &path)?;
+        let column = required_column(parent, name, &path)?;
+        let expected = || wrong_type(&path, "List(Utf8 or Utf8View)", column.data_type());
+        let list = column.as_list_opt::<i32>().ok_or_else(expected)?;
+        let values = Strings::new(list.values(), &path).map_err(|_| expected())?;
         Ok(Self {
             list: list.clone(),
             values,
@@ -336,17 +353,18 @@ impl RequiredStringList {
         })
     }
 
-    pub(crate) fn get(&self, row: usize) -> Result<Vec<&str>> {
+    pub(crate) fn get(
+        &self,
+        row: usize,
+    ) -> Result<impl ExactSizeIterator<Item = &str> + Clone + '_> {
         if self.list.is_null(row) {
             return Err(null_in(&self.path));
         }
-        offsets(&self.list, row)
-            .map(|i| {
-                self.values
-                    .get(i)
-                    .ok_or_else(|| Error::schema(format!("null item in field {}", self.path)))
-            })
-            .collect()
+        let range = offsets(&self.list, row);
+        if range.clone().any(|i| self.values.get(i).is_none()) {
+            return Err(Error::schema(format!("null item in field {}", self.path)));
+        }
+        Ok(range.map(|i| self.values.get(i).unwrap_or_default()))
     }
 }
 
@@ -358,9 +376,10 @@ pub(crate) struct RequiredBool {
 impl RequiredBool {
     pub(crate) fn new(parent: &StructArray, path: &str, name: &str) -> Result<Self> {
         let path = child_path(path, name);
-        let array = required_column(parent, name, &path)?
+        let column = required_column(parent, name, &path)?;
+        let array = column
             .as_boolean_opt()
-            .ok_or_else(|| wrong_type(&path))?
+            .ok_or_else(|| wrong_type(&path, DataType::Boolean, column.data_type()))?
             .clone();
         Ok(Self { array, path })
     }
@@ -388,13 +407,10 @@ impl<C> RequiredStructList<C> {
         columns: impl FnOnce(&StructArray, &str) -> Result<C>,
     ) -> Result<Self> {
         let path = child_path(path, name);
-        let list = required_column(parent, name, &path)?
-            .as_list_opt::<i32>()
-            .ok_or_else(|| wrong_type(&path))?;
-        let items = list
-            .values()
-            .as_struct_opt()
-            .ok_or_else(|| wrong_type(&path))?;
+        let column = required_column(parent, name, &path)?;
+        let expected = || wrong_type(&path, "List(Struct)", column.data_type());
+        let list = column.as_list_opt::<i32>().ok_or_else(expected)?;
+        let items = list.values().as_struct_opt().ok_or_else(expected)?;
         Ok(Self {
             items: items.nulls().cloned(),
             columns: columns(items, &path)?,
@@ -427,9 +443,10 @@ impl<C> RequiredStruct<C> {
         columns: impl FnOnce(&StructArray, &str) -> Result<C>,
     ) -> Result<Self> {
         let path = child_path(path, name);
-        let array = required_column(parent, name, &path)?
+        let column = required_column(parent, name, &path)?;
+        let array = column
             .as_struct_opt()
-            .ok_or_else(|| wrong_type(&path))?;
+            .ok_or_else(|| wrong_type(&path, "Struct", column.data_type()))?;
         Ok(Self {
             nulls: array.nulls().cloned(),
             columns: columns(array, &path)?,
@@ -460,7 +477,9 @@ impl<C> OptionalStruct<C> {
             None => None,
             Some(column) => {
                 let path = child_path(path, name);
-                let array = column.as_struct_opt().ok_or_else(|| wrong_type(&path))?;
+                let array = column
+                    .as_struct_opt()
+                    .ok_or_else(|| wrong_type(&path, "Struct", column.data_type()))?;
                 Some((array.nulls().cloned(), columns(array, &path)?))
             }
         };
@@ -535,6 +554,40 @@ mod tests {
     }
 
     #[test]
+    fn type_errors_name_types() {
+        let ints: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+        let item = Arc::new(Field::new("item", DataType::Float64, true));
+        let eight: ArrayRef = Arc::new(FixedSizeListArray::new(
+            item,
+            8,
+            Arc::new(Float64Array::from(vec![0.0; 8])),
+            None,
+        ));
+        let a = parent(vec![("x", ints), ("k", eight)]);
+        let message = |result: Result<()>| result.unwrap_err().to_string();
+        assert_eq!(
+            message(Required::<Float64Type>::new(&a, "a", "x").map(drop)),
+            "field a.x has an unexpected type: expected Float64, found Int64"
+        );
+        assert_eq!(
+            message(RequiredString::new(&a, "", "x").map(drop)),
+            "field x has an unexpected type: expected Utf8 or Utf8View, found Int64"
+        );
+        assert_eq!(
+            message(RequiredFixedList::<Float64Type, 9>::new(&a, "", "k").map(drop)),
+            "field k has an unexpected type: expected FixedSizeList(9 x Float64), found FixedSizeList(8 x Float64)"
+        );
+        assert_eq!(
+            message(OptionalF64List::new(&a, "", "x").map(drop)),
+            "field x has an unexpected type: expected List(Float64), found Int64"
+        );
+        assert_eq!(
+            message(RequiredStruct::new(&a, "", "x", |_, _| Ok(())).map(drop)),
+            "field x has an unexpected type: expected Struct, found Int64"
+        );
+    }
+
+    #[test]
     fn strings_and_views() {
         let utf8: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None]));
         let view: ArrayRef = Arc::new(StringViewArray::from(vec![Some("b"), None]));
@@ -571,6 +624,59 @@ mod tests {
         let covariance = OptionalF64List::new(&sliced, "", "covariance").unwrap();
         schema_error(covariance.get(0), "null item");
         assert_eq!(covariance.get(1).unwrap(), None);
+    }
+
+    #[test]
+    fn null_items_refused() {
+        let item = Arc::new(Field::new("item", DataType::Float64, true));
+        let fixed = FixedSizeListArray::new(
+            item,
+            3,
+            Arc::new(Float64Array::from(vec![
+                Some(1.0),
+                Some(2.0),
+                Some(3.0),
+                Some(4.0),
+                None,
+                Some(6.0),
+            ])),
+            None,
+        );
+        let names = ListArray::new(
+            Arc::new(Field::new("item", DataType::Utf8, true)),
+            OffsetBuffer::new(vec![0, 1, 3].into()),
+            Arc::new(StringArray::from(vec![Some("a"), Some("b"), None])),
+            None,
+        );
+        let x = Field::new("x", DataType::Float64, false);
+        let points = StructArray::new(
+            vec![x.clone()].into(),
+            vec![Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0])) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+        let transforms = ListArray::new(
+            Arc::new(Field::new("item", DataType::Struct(vec![x].into()), true)),
+            OffsetBuffer::new(vec![0, 1, 3].into()),
+            Arc::new(points),
+            None,
+        );
+        let a = parent(vec![
+            ("k", Arc::new(fixed)),
+            ("names", Arc::new(names)),
+            ("transforms", Arc::new(transforms)),
+        ]);
+        let k = RequiredFixedList::<Float64Type, 3>::new(&a, "", "k").unwrap();
+        assert_eq!(k.get(0).unwrap(), &[1.0, 2.0, 3.0]);
+        schema_error(k.get(1), "null item in field k");
+        let names = RequiredStringList::new(&a, "", "names").unwrap();
+        assert_eq!(names.get(0).unwrap().collect::<Vec<_>>(), ["a"]);
+        schema_error(
+            names.get(1).map(Iterator::count),
+            "null item in field names",
+        );
+        let transforms = RequiredStructList::new(&a, "", "transforms", |_, _| Ok(())).unwrap();
+        assert_eq!(transforms.get(0).unwrap().1, 0..1);
+        schema_error(transforms.get(1), "null item in field transforms");
     }
 
     #[test]

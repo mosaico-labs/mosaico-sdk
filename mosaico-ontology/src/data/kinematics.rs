@@ -7,6 +7,7 @@ use mosaico_core::{Encode, Error, Format, Ontology, RecordBuilder, Result};
 
 use crate::arrow::build::{Nested, StructBuilder, struct_field};
 use crate::arrow::columns::{OptionalStruct, RequiredString, RequiredStruct};
+use crate::data::at;
 use crate::data::geometry::{
     Extras, ExtrasBuilder, Pose, PoseBuilder, PoseColumns, PoseView, Vector3d, Vector3dBuilder,
     Vector3dColumns, Vector3dView, extras_size,
@@ -15,7 +16,7 @@ use crate::data::header::{Header, HeaderView, check_header};
 
 macro_rules! linear_angular {
     ($name:ident, $columns:ident, $view:ident, $builder:ident) => {
-        #[derive(Debug, Clone, PartialEq)]
+        #[derive(Debug, Clone, Default, PartialEq)]
         pub struct $name {
             pub linear: Option<Vector3d>,
             pub angular: Option<Vector3d>,
@@ -98,8 +99,12 @@ macro_rules! linear_angular {
                         " must have 'linear' or 'angular'"
                     )));
                 }
-                self.linear.as_ref().map_or(Ok(()), Vector3d::check)?;
-                self.angular.as_ref().map_or(Ok(()), Vector3d::check)?;
+                self.linear
+                    .as_ref()
+                    .map_or(Ok(()), |linear| at("linear", linear.check()))?;
+                self.angular
+                    .as_ref()
+                    .map_or(Ok(()), |angular| at("angular", angular.check()))?;
                 check_header(&self.header)
             }
         }
@@ -305,11 +310,11 @@ impl Encode for MotionState {
     }
 
     fn check(&self) -> Result<()> {
-        self.pose.check()?;
-        self.velocity.check()?;
-        self.acceleration
-            .as_ref()
-            .map_or(Ok(()), Acceleration::check)?;
+        at("pose", self.pose.check())?;
+        at("velocity", self.velocity.check())?;
+        self.acceleration.as_ref().map_or(Ok(()), |acceleration| {
+            at("acceleration", acceleration.check())
+        })?;
         check_header(&self.header)
     }
 }
