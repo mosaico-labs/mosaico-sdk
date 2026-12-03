@@ -66,6 +66,17 @@ impl SequenceHandler {
     }
 
     #[getter]
+    fn skipped_topics(&self) -> PyResult<Vec<String>> {
+        Ok(self
+            .0
+            .get()?
+            .skipped_topics()
+            .iter()
+            .map(|skipped| skipped.error.to_string())
+            .collect())
+    }
+
+    #[getter]
     fn total_size_bytes(&self) -> PyResult<u64> {
         Ok(self.0.get()?.total_size_bytes())
     }
@@ -86,6 +97,27 @@ impl SequenceHandler {
     }
 
     #[pyo3(signature = (topics, start_timestamp_ns = None, end_timestamp_ns = None, join = false))]
+    fn get_batch_streamers(
+        &self,
+        py: Python<'_>,
+        topics: Vec<Bound<'_, PyAny>>,
+        start_timestamp_ns: Option<i64>,
+        end_timestamp_ns: Option<i64>,
+        join: bool,
+    ) -> PyResult<Vec<BatchStream>> {
+        let handler = self.0.get()?;
+        let selected = selected(&topics)?;
+        let streamers = run(
+            py,
+            handler.get_batch_streamers_for(selected, range(start_timestamp_ns, end_timestamp_ns)),
+        )?;
+        Ok(streamers
+            .into_iter()
+            .map(|streamer| BatchStream::new(streamer, join))
+            .collect())
+    }
+
+    #[pyo3(signature = (topics, start_timestamp_ns = None, end_timestamp_ns = None, join = false))]
     fn get_window_streamer(
         &self,
         py: Python<'_>,
@@ -95,15 +127,7 @@ impl SequenceHandler {
         join: bool,
     ) -> PyResult<WindowStream> {
         let handler = self.0.get()?;
-        let mut selected = Vec::with_capacity(topics.len());
-        for topic in &topics {
-            let Ok(given) = topic.cast::<TopicHandler>() else {
-                return Err(invalid(format!(
-                    "topics must hold TopicHandler objects, not {topic}"
-                )));
-            };
-            selected.push(given.get().0.get()?.clone());
-        }
+        let selected = selected(&topics)?;
         let streamer = run(
             py,
             handler.get_window_streamer_for(selected, range(start_timestamp_ns, end_timestamp_ns)),
@@ -133,9 +157,10 @@ impl SequenceHandler {
         Ok(SequenceHandler(ProcessBound::new(handler)))
     }
 
-    fn close(&self) -> PyResult<()> {
-        self.0.get()?.close();
-        Ok(())
+    fn close(&self) {
+        if let Some(handler) = self.0.here() {
+            handler.close();
+        }
     }
 }
 
@@ -237,21 +262,13 @@ impl TopicHandler {
             py,
             handler.get_batch_streamer(range(start_timestamp_ns, end_timestamp_ns)),
         )?;
-        let schema = streamer.schema().clone();
-        let handle = ProcessBound::new(streamer.close_handle());
-        let feed = Feed::new(streamer, join);
-        let busy = feed.busy();
-        Ok(BatchStream {
-            schema,
-            handle,
-            busy,
-            inner: ProcessBound::new(Mutex::new(Some(Delivered::new(feed)))),
-        })
+        Ok(BatchStream::new(streamer, join))
     }
 
-    fn close(&self) -> PyResult<()> {
-        self.0.get()?.close();
-        Ok(())
+    fn close(&self) {
+        if let Some(handler) = self.0.here() {
+            handler.close();
+        }
     }
 }
 
@@ -306,6 +323,34 @@ pub(crate) struct BatchStream {
     inner: ProcessBound<Mutex<Option<BatchFeed>>>,
 }
 
+impl BatchStream {
+    fn new(streamer: mosaico_core::TopicBatchStreamer, join: bool) -> Self {
+        let schema = streamer.schema().clone();
+        let handle = ProcessBound::new(streamer.close_handle());
+        let feed = Feed::new(streamer, join);
+        let busy = feed.busy();
+        Self {
+            schema,
+            handle,
+            busy,
+            inner: ProcessBound::new(Mutex::new(Some(Delivered::new(feed)))),
+        }
+    }
+}
+
+fn selected(topics: &[Bound<'_, PyAny>]) -> PyResult<Vec<mosaico_core::TopicHandler>> {
+    let mut selected = Vec::with_capacity(topics.len());
+    for topic in topics {
+        let Ok(given) = topic.cast::<TopicHandler>() else {
+            return Err(invalid(format!(
+                "topics must hold TopicHandler objects, not {topic}"
+            )));
+        };
+        selected.push(given.get().0.get()?.clone());
+    }
+    Ok(selected)
+}
+
 #[pymethods]
 impl BatchStream {
     #[getter]
@@ -321,7 +366,7 @@ impl BatchStream {
         }
         let _entered = enter(self as *const Self as usize)?;
         let inner = self.inner.get()?;
-        let next = wait_now(py, async {
+        let read = async {
             let mut state = inner.lock().await;
             let delivered = state.as_mut()?;
             Some(
@@ -329,7 +374,11 @@ impl BatchStream {
                     .next(seq, async |feed| feed.next(contended).await)
                     .await,
             )
-        })?
+        };
+        let next = match self.busy.ahead() {
+            true => wait(py, read),
+            false => wait_now(py, read),
+        }?
         .ok_or_else(|| {
             StreamClosedError::new_err(
                 "the stream was exported with __arrow_c_stream__: read it from the exported reader",
@@ -344,22 +393,15 @@ impl BatchStream {
     }
 
     fn close(&self) -> PyResult<()> {
-        self.handle.get()?.close();
+        let Some(handle) = self.handle.here() else {
+            return Ok(());
+        };
+        handle.close();
         self.release()
     }
 
     fn export<'py>(&self, py: Python<'py>, seen: u64) -> PyResult<Bound<'py, PyCapsule>> {
-        self.export_after(py, Some(seen))
-    }
-
-    #[pyo3(signature = (requested_schema = None))]
-    fn __arrow_c_stream__<'py>(
-        &self,
-        py: Python<'py>,
-        requested_schema: Option<Bound<'py, PyAny>>,
-    ) -> PyResult<Bound<'py, PyCapsule>> {
-        let _ = requested_schema;
-        self.export_after(py, None)
+        self.export_after(py, seen)
     }
 }
 
@@ -368,29 +410,36 @@ impl BatchStream {
         Ok(self.handle.get()?.is_closed() && !self.busy.holds_open())
     }
 
-    fn export_after<'py>(
-        &self,
-        py: Python<'py>,
-        seen: Option<u64>,
-    ) -> PyResult<Bound<'py, PyCapsule>> {
+    fn export_after<'py>(&self, py: Python<'py>, seen: u64) -> PyResult<Bound<'py, PyCapsule>> {
         if self.closed()? {
             self.release()?;
             return Err(StreamClosedError::new_err("stream closed"));
         }
         let _entered = enter(self as *const Self as usize)?;
         let inner = self.inner.get()?;
-        let taken = wait(py, async { inner.lock().await.take() })?;
-        let Some(delivered) = taken else {
+        let taken = wait(py, async {
+            let mut inner = inner.lock().await;
+            let delivered = inner.take()?;
+            match delivered.source.into_direct() {
+                Ok(source) => Some(Ok((source, delivered.count, delivered.last))),
+                Err(source) => {
+                    *inner = Some(Delivered {
+                        source,
+                        ..delivered
+                    });
+                    Some(Err(()))
+                }
+            }
+        })?;
+        let Some(taken) = taken else {
             return Err(StreamClosedError::new_err(
                 "the stream was already exported with __arrow_c_stream__",
             ));
         };
-        let pending = delivered
-            .last
-            .filter(|_| seen.is_some_and(|seen| delivered.count == seen.saturating_add(1)));
-        let Some(source) = delivered.source.into_direct() else {
+        let Ok((source, count, last)) = taken else {
             return Err(invalid("a stream opened with join=True cannot be exported"));
         };
+        let pending = last.filter(|_| count == seen.saturating_add(1));
         let reader = BlockingReader::new(self.schema.clone(), source, pending);
         stream_capsule(py, Box::new(reader))
     }
@@ -455,13 +504,17 @@ impl WindowStream {
         }
         let _entered = enter(self as *const Self as usize)?;
         let inner = self.inner.get()?;
-        let next = run_now(py, async {
+        let read = async {
             inner
                 .lock()
                 .await
                 .next(seq, async |feed| feed.next(contended).await)
                 .await
-        })?;
+        };
+        let next = match self.busy.ahead() {
+            true => run(py, read),
+            false => run_now(py, read),
+        }?;
         let Some(window) = next else {
             return Ok(None);
         };
@@ -481,7 +534,10 @@ impl WindowStream {
     }
 
     fn close(&self) -> PyResult<()> {
-        self.handles.get()?.iter().for_each(|h| h.close());
+        let Some(handles) = self.handles.here() else {
+            return Ok(());
+        };
+        handles.iter().for_each(|h| h.close());
         if let Ok(mut inner) = self.inner.get()?.try_lock() {
             inner.source.close();
             inner.last = None;

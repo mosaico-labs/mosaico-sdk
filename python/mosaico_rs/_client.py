@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime
 import logging
 import operator
 import os
@@ -14,7 +15,7 @@ from mosaicolabs import (
     Serializable,
     SessionLevelErrorPolicy,
 )
-from mosaicolabs.comm.notifications import Notification, NotificationType, _parse_datetime_str
+from mosaicolabs.comm.notifications import Notification, NotificationType
 from mosaicolabs.query import builders as _sdk
 from mosaicolabs.platform.server_config import SemVerItem, ServerConfig, ServerInfo
 
@@ -22,6 +23,7 @@ from . import _core
 from ._errors import InvalidArgumentError
 from ._query import Query, QueryPart, QueryResponse, run_query
 from ._reader import SequenceHandler, TopicHandler, open_topic
+from ._schema import optional_int64
 from ._writer import SequenceUpdater, SequenceWriter
 
 T = TypeVar("T", bound=Serializable)
@@ -29,7 +31,7 @@ T = TypeVar("T", bound=Serializable)
 _TLS_CERT_ENV = "MOSAICO_TLS_CERT_FILE"
 _API_KEY_ENV = "MOSAICO_API_KEY"
 
-_log = logging.getLogger(__name__)
+_log = logging.getLogger("mosaicolabs.client")
 
 
 def _compression(value: object) -> str | None:
@@ -61,7 +63,26 @@ def _tls_cert(path: str | None) -> bytes | None:
         raise InvalidArgumentError(f"cannot read the tls certificate from {path}: {e}") from None
 
 
+def _port(value: Any) -> int:
+    if isinstance(value, bool):
+        raise InvalidArgumentError("port must be an int, not bool")
+    if isinstance(value, str):
+        if not (value.isascii() and value.isdigit()):
+            raise InvalidArgumentError(f"port must be an int, not {value!r}")
+        port = int(value)
+    else:
+        try:
+            port = operator.index(value)
+        except TypeError:
+            raise InvalidArgumentError(f"port must be an int, not {value!r}") from None
+    if not 1 <= port <= 65535:
+        raise InvalidArgumentError(f"invalid port {port}: expected 1-65535")
+    return port
+
+
 def _page_limit(label: str, value: Any) -> int:
+    if isinstance(value, bool):
+        raise InvalidArgumentError(f"{label} must be an int, not bool")
     try:
         limit = operator.index(value)
     except TypeError:
@@ -73,14 +94,17 @@ def _page_limit(label: str, value: Any) -> int:
     return limit
 
 
-def _notifications(items: list[tuple[str, str | None, str, str, str]]) -> list[Notification]:
+_EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
+
+
+def _notifications(items: list[tuple[str, str | None, str, str, int]]) -> list[Notification]:
     return [
         Notification(
             sequence_name=sequence,
             topic_name=topic,
             type=NotificationType(kind),
             message=message,
-            created_datetime=_parse_datetime_str(created),
+            created_datetime=_EPOCH + datetime.timedelta(microseconds=created // 1000),
         )
         for sequence, topic, kind, message, created in items
     ]
@@ -89,6 +113,8 @@ def _notifications(items: list[tuple[str, str | None, str, str, str]]) -> list[N
 class MosaicoClient:
     def __init__(self, core: _core.Client) -> None:
         self._core = core
+        self._pid = os.getpid()
+        self._closed = False
 
     @classmethod
     def connect(
@@ -104,15 +130,15 @@ class MosaicoClient:
         max_streams_per_connection: int | None = None,
     ) -> MosaicoClient:
         core = _core.Client.connect(
-            host,
-            port,
+            str(host),
+            _port(port),
             float(timeout),
-            enable_tls,
+            bool(enable_tls),
             _tls_cert(tls_cert_path),
             api_key,
             _compression(compression),
-            read_window_size,
-            max_streams_per_connection,
+            optional_int64("read_window_size", read_window_size),
+            optional_int64("max_streams_per_connection", max_streams_per_connection),
         )
         return cls(core)
 
@@ -159,7 +185,7 @@ class MosaicoClient:
     def sequence_create(
         self,
         sequence_name: str,
-        metadata: dict[str, Any],
+        metadata: dict[str, Any] | None,
         on_error: SessionLevelErrorPolicy = SessionLevelErrorPolicy.Report,
     ) -> SequenceWriter:
         return SequenceWriter(self._core, sequence_name, metadata, on_error)
@@ -235,5 +261,17 @@ class MosaicoClient:
     ) -> QueryResponse:
         return run_query(self._core, queries, query, timeout)
 
+    def clear_sequence_handlers_cache(self) -> None:
+        return None
+
+    def clear_topic_handlers_cache(self) -> None:
+        return None
+
     def close(self) -> None:
         self._core.close()
+        self._closed = True
+
+    def __del__(self) -> None:
+        if getattr(self, "_closed", True) or getattr(self, "_pid", None) != os.getpid():
+            return
+        _log.warning("MosaicoClient destroyed without calling close(). Resources may not have been released properly.")

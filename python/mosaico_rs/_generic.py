@@ -61,7 +61,7 @@ def _generic_spec(ontology: type[Serializable]) -> OntologySpec:
         build = _unmodeled(ontology, struct)
     else:
         optional = frozenset(_optional(ontology, ""))
-        view = _view_class(f"{name}View", struct, ontology, optional, "", name, raw=False)
+        view = _HAND.get(ontology) or _view_class(f"{name}View", struct, ontology, optional, "", name, raw=False)
         build = _modeled(ontology, struct)
     return OntologySpec(ontology, tag, wire_schema(ontology), optional, view, build)
 

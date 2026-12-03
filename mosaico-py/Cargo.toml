@@ -18,5 +18,6 @@ arrow-buffer.workspace = true
 arrow-schema = { workspace = true, features = ["ffi"] }
 arrow-select.workspace = true
 arrow-data = { workspace = true, features = ["ffi"] }
+libc = "0.2"
 pyo3.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }

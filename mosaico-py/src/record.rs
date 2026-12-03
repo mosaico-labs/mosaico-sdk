@@ -1,12 +1,14 @@
 use std::str::FromStr;
 
 use mosaico_ontology::{
-    CompressedImage, Header, Image, ImageFormat, Imu, Quaternion, Time, Vector3d,
+    Bytes, CompressedImage, Header, Image, ImageFormat, Imu, Quaternion, Time, Vector3d,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::conversion::FromPyObjectOwned;
+use pyo3::exceptions::PyException;
 use pyo3::intern;
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::{PyBytes, PyString};
 
 use crate::errors::invalid;
@@ -31,6 +33,9 @@ fn field<'py, T: FromPyObjectOwned<'py>>(
 
 fn at(name: &Bound<'_, PyString>, error: PyErr) -> PyErr {
     let py = name.py();
+    if !error.is_instance_of::<PyException>(py) {
+        return error;
+    }
     let message = error
         .value(py)
         .str()
@@ -123,14 +128,14 @@ pub(crate) fn imu(object: &Bound<'_, PyAny>) -> PyResult<Imu> {
     })
 }
 
-fn bytes(object: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+fn bytes(object: &Bound<'_, PyAny>) -> PyResult<Bytes> {
     let py = object.py();
     let data = object.getattr(intern!(py, "data"))?;
     if let Ok(bytes) = data.cast::<PyBytes>() {
-        return Ok(bytes.as_bytes().to_vec());
+        return Ok(Bytes::from_owner(PyBackedBytes::from(bytes.clone())));
     }
     match PyBuffer::<u8>::get(&data) {
-        Ok(buffer) => buffer.to_vec(py),
+        Ok(buffer) => buffer.to_vec(py).map(Bytes::from),
         Err(_) => Err(invalid(format!(
             "field 'data' must be bytes, not {}",
             data.get_type().name()?

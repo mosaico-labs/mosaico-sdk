@@ -2,8 +2,8 @@ use std::cell::RefCell;
 use std::mem::ManuallyDrop;
 use std::pin::pin;
 use std::ptr;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Once};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::Thread;
 use std::time::Duration;
@@ -19,9 +19,40 @@ pub(crate) const SIGNAL_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
 static MAIN_THREAD: AtomicU64 = AtomicU64::new(0);
 static MAIN_PID: AtomicU64 = AtomicU64::new(0);
+static PID: AtomicU32 = AtomicU32::new(0);
 
 thread_local! {
     static ENTERED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn track_pid() {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        #[cfg(unix)]
+        if unsafe { libc::pthread_atfork(None, None, Some(refresh_pid)) } != 0 {
+            return;
+        }
+        PID.store(std::process::id(), Ordering::Release);
+    });
+}
+
+#[cfg(unix)]
+#[allow(clippy::useless_conversion)]
+extern "C" fn refresh_pid() {
+    let pid = std::process::id();
+    PID.store(pid, Ordering::Release);
+    if MAIN_PID.load(Ordering::Acquire) != 0 {
+        let current = u64::from(unsafe { pyo3::ffi::PyThread_get_thread_ident() });
+        MAIN_THREAD.store(current, Ordering::Release);
+        MAIN_PID.store(u64::from(pid), Ordering::Release);
+    }
+}
+
+pub(crate) fn pid() -> u32 {
+    match PID.load(Ordering::Acquire) {
+        0 => std::process::id(),
+        pid => pid,
+    }
 }
 
 pub(crate) fn set_main_thread(py: Python<'_>) -> PyResult<()> {
@@ -31,13 +62,13 @@ pub(crate) fn set_main_thread(py: Python<'_>) -> PyResult<()> {
         .getattr("ident")?
         .extract()?;
     MAIN_THREAD.store(ident, Ordering::Release);
-    MAIN_PID.store(u64::from(std::process::id()), Ordering::Release);
+    MAIN_PID.store(u64::from(pid()), Ordering::Release);
     Ok(())
 }
 
 #[allow(clippy::useless_conversion)]
 pub(crate) fn on_main_thread() -> bool {
-    if MAIN_PID.load(Ordering::Acquire) != u64::from(std::process::id()) {
+    if MAIN_PID.load(Ordering::Acquire) != u64::from(pid()) {
         return true;
     }
     let current = u64::from(unsafe { pyo3::ffi::PyThread_get_thread_ident() });
@@ -77,7 +108,7 @@ struct ProcessRuntime {
 pub(crate) fn runtime() -> Result<&'static Runtime, String> {
     static CURRENT: AtomicPtr<ProcessRuntime> = AtomicPtr::new(ptr::null_mut());
 
-    let pid = std::process::id();
+    let pid = pid();
     let mut current = CURRENT.load(Ordering::Acquire);
     loop {
         if let Some(installed) = unsafe { current.as_ref() }
@@ -175,6 +206,12 @@ where
             })
         });
         if let Ok(output) = polled {
+            if signal.is_none()
+                && let Err(error) = py.check_signals()
+            {
+                interrupter.interrupt();
+                signal = Some(error);
+            }
             return Ok(match signal {
                 Some(signal) => Closing::Interrupted(output, signal),
                 None => Closing::Done(output),
@@ -233,20 +270,24 @@ pub(crate) struct ProcessBound<T> {
 impl<T> ProcessBound<T> {
     pub(crate) fn new(value: T) -> Self {
         Self {
-            pid: std::process::id(),
+            pid: pid(),
             value: ManuallyDrop::new(value),
         }
     }
 
     pub(crate) fn get(&self) -> PyResult<&T> {
-        if self.pid == std::process::id() {
+        if self.pid == pid() {
             return Ok(&self.value);
         }
         Err(MosaicoError::new_err(fork_message(self.pid)))
     }
 
+    pub(crate) fn here(&self) -> Option<&T> {
+        (self.pid == pid()).then_some(&*self.value)
+    }
+
     pub(crate) fn get_mut(&mut self) -> Result<&mut T, String> {
-        if self.pid == std::process::id() {
+        if self.pid == pid() {
             return Ok(&mut self.value);
         }
         Err(fork_message(self.pid))
@@ -262,7 +303,7 @@ pub(crate) fn fork_message(pid: u32) -> String {
 
 impl<T> Drop for ProcessBound<T> {
     fn drop(&mut self) {
-        if self.pid == std::process::id() {
+        if self.pid == pid() {
             unsafe { ManuallyDrop::drop(&mut self.value) }
         }
     }

@@ -32,6 +32,20 @@ def is_int64(value: Any) -> bool:
         return False
 
 
+def int64_arg(label: str, value: Any) -> int:
+    if not is_int64(value):
+        raise InvalidArgumentError(f"'{label}' must be an int64, got {value!r}")
+    return operator.index(value)
+
+
+def optional_int64(label: str, value: Any) -> int | None:
+    if value is None:
+        return None
+    if not is_int64(value):
+        raise InvalidArgumentError(f"'{label}' must be an int64 or None, got {value!r}")
+    return operator.index(value)
+
+
 def check_ontology(ontology: object) -> type[Serializable]:
     if not (isinstance(ontology, type) and issubclass(ontology, Serializable)):
         raise InvalidArgumentError(f"ontology must be an ontology class such as IMU, not {ontology!r}")
@@ -126,6 +140,30 @@ def _type_problem(expected: pa.DataType, found: pa.DataType, name: str, optional
     if compatible:
         return None
     return f"field '{name}' is {_type_name(found)}, expected {_type_name(expected)}"
+
+
+def extra_field(spec: OntologySpec, actual: pa.Schema) -> str | None:
+    return _extra_in(spec.schema, actual, "")
+
+
+def _extra_in(expected: pa.Schema | pa.StructType, actual: pa.Schema | pa.StructType, path: str) -> str | None:
+    for field in actual:
+        name = f"{path}.{field.name}" if path else field.name
+        i = expected.get_field_index(field.name)
+        if i < 0:
+            return name
+        extra = _extra_type(expected.field(i).type, field.type, name)
+        if extra is not None:
+            return extra
+    return None
+
+
+def _extra_type(expected: pa.DataType, found: pa.DataType, name: str) -> str | None:
+    if isinstance(expected, pa.StructType) and isinstance(found, pa.StructType):
+        return _extra_in(expected, found, name)
+    if isinstance(expected, pa.ListType) and isinstance(found, pa.ListType):
+        return _extra_type(expected.value_type, found.value_type, name)
+    return None
 
 
 def _type_name(t: pa.DataType) -> str:

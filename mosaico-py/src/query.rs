@@ -18,38 +18,11 @@ pub(crate) type DataEntry<'py> = (String, Option<String>, String, Bound<'py, PyA
 type ClusterTuple = (u64, i64, i64);
 
 fn operator(name: &str) -> PyResult<Operator> {
-    Ok(match name {
-        "eq" => Operator::Eq,
-        "neq" => Operator::Neq,
-        "lt" => Operator::Lt,
-        "leq" => Operator::Leq,
-        "gt" => Operator::Gt,
-        "geq" => Operator::Geq,
-        "between" => Operator::Between,
-        "outside" => Operator::Outside,
-        "in" => Operator::In,
-        "match" => Operator::Match,
-        "ex" => Operator::Ex,
-        "nex" => Operator::Nex,
-        _ => return Err(invalid(format!("unknown query operator '{name}'"))),
-    })
+    Operator::from_name(name).ok_or_else(|| invalid(format!("unknown query operator '{name}'")))
 }
 
 fn aggregator(name: &str) -> PyResult<Aggregator> {
-    Ok(match name {
-        "max" => Aggregator::Max,
-        "min" => Aggregator::Min,
-        "range" => Aggregator::Range,
-        "count" => Aggregator::Count,
-        "count_valid" => Aggregator::CountValid,
-        "mean" => Aggregator::Mean,
-        "var" => Aggregator::Var,
-        "std" => Aggregator::Std,
-        "first" => Aggregator::First,
-        "last" => Aggregator::Last,
-        "rate" => Aggregator::Rate,
-        _ => return Err(invalid(format!("unknown aggregator '{name}'"))),
-    })
+    Aggregator::from_name(name).ok_or_else(|| invalid(format!("unknown aggregator '{name}'")))
 }
 
 fn shown(value: &Bound<'_, PyAny>) -> Option<String> {
@@ -321,7 +294,7 @@ pub(crate) fn intersect_topics(
         py,
         || "intersect".to_owned(),
         limit,
-        mosaico_core::intersect_topics(topics, &options),
+        mosaico_core::intersect_topics(&topics, &options),
     )
     .map(tuples)
 }

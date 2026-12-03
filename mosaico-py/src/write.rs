@@ -5,7 +5,7 @@ use mosaico_core::{
     Encode, Error, FlushPolicy, Format, Interrupter, TopicLevelErrorPolicy, TopicWriterStatus,
     UserMetadata,
 };
-use pyo3::exceptions::PyBaseException;
+use pyo3::exceptions::{PyBaseException, PyException};
 use pyo3::prelude::*;
 use tokio::sync::Mutex;
 
@@ -22,6 +22,7 @@ pub(crate) struct SequenceWriter {
     session_locator: String,
     interrupter: Interrupter,
     left_open: AtomicBool,
+    left_open_uncertain: AtomicBool,
     inner: ProcessBound<Mutex<Option<mosaico_core::SequenceWriter>>>,
 }
 
@@ -31,6 +32,7 @@ impl SequenceWriter {
             session_locator: writer.session_locator().to_owned(),
             interrupter: writer.interrupter(),
             left_open: AtomicBool::new(false),
+            left_open_uncertain: AtomicBool::new(false),
             inner: ProcessBound::new(Mutex::new(Some(writer))),
         }
     }
@@ -43,6 +45,9 @@ impl SequenceWriter {
         let left_open = |result: &mosaico_core::Result<()>| {
             if result.as_ref().is_err_and(Error::left_open) {
                 self.left_open.store(true, Ordering::Relaxed);
+            }
+            if result.as_ref().is_err_and(Error::left_open_uncertain) {
+                self.left_open_uncertain.store(true, Ordering::Relaxed);
             }
         };
         match closing {
@@ -61,9 +66,32 @@ impl SequenceWriter {
             }
             Closing::Abandoned(signal) => {
                 self.left_open.store(true, Ordering::Relaxed);
+                self.left_open_uncertain.store(true, Ordering::Relaxed);
                 Err(signal)
             }
         }
+    }
+}
+
+pub(crate) type Opened = (Option<SequenceWriter>, Option<Py<PyBaseException>>);
+
+pub(crate) fn opened(
+    py: Python<'_>,
+    closing: Closing<mosaico_core::Result<mosaico_core::SequenceWriter>>,
+) -> PyResult<Opened> {
+    match closing {
+        Closing::Done(created) => Ok((
+            Some(SequenceWriter::new(created.map_err(sequence_error)?)),
+            None,
+        )),
+        Closing::Interrupted(Ok(writer), signal) => Ok((
+            Some(SequenceWriter::new(writer)),
+            Some(signal.into_value(py)),
+        )),
+        Closing::Interrupted(Err(error), signal) => {
+            Err(interrupted(py, signal, error, sequence_error))
+        }
+        Closing::Abandoned(signal) => Ok((None, Some(signal.into_value(py)))),
     }
 }
 
@@ -88,6 +116,7 @@ fn push_value<T: Encode>(
 ) -> PyResult<()> {
     match value {
         Ok(value) => run_now(py, writer.push(timestamp_ns, &value)),
+        Err(error) if !error.is_instance_of::<PyException>(py) => Err(error),
         Err(error) => {
             let message = error
                 .value(py)
@@ -121,6 +150,11 @@ impl SequenceWriter {
     #[getter]
     fn left_open(&self) -> bool {
         self.left_open.load(Ordering::Relaxed)
+    }
+
+    #[getter]
+    fn left_open_uncertain(&self) -> bool {
+        self.left_open_uncertain.load(Ordering::Relaxed)
     }
 
     #[pyo3(signature = (name, ontology_tag, format, schema, metadata, on_error))]
@@ -265,10 +299,12 @@ impl TopicWriter {
         self.1.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn import(&self, batch: &Bound<'_, PyAny>) -> Result<Imported, String> {
+    fn import(&self, batch: &Bound<'_, PyAny>) -> PyResult<Result<Imported, String>> {
         let known = self.known_schema().clone();
         let imported = import_batch(batch, known)?;
-        *self.known_schema() = Some(imported.known().clone());
+        if let Ok(imported) = &imported {
+            *self.known_schema() = Some(imported.known().clone());
+        }
         Ok(imported)
     }
 }
@@ -301,6 +337,11 @@ impl TopicWriter {
     }
 
     #[getter]
+    fn ontology_tag(&self) -> PyResult<String> {
+        Ok(self.0.get()?.ontology_tag().to_owned())
+    }
+
+    #[getter]
     fn dropped_record_count(&self) -> PyResult<u64> {
         Ok(self.0.get()?.dropped_record_count())
     }
@@ -308,7 +349,7 @@ impl TopicWriter {
     fn push_batch(&self, py: Python<'_>, batch: &Bound<'_, PyAny>) -> PyResult<()> {
         let writer = self.0.get()?;
         let _entered = enter(self.2.id())?;
-        let batch = self.import(batch);
+        let batch = self.import(batch)?;
         run(py, async {
             match batch.and_then(Imported::owned) {
                 Ok(batch) => writer.push_batch(batch).await,
@@ -320,7 +361,7 @@ impl TopicWriter {
     fn push_row(&self, py: Python<'_>, row: &Bound<'_, PyAny>) -> PyResult<()> {
         let writer = self.0.get()?;
         let _entered = enter(self.2.id())?;
-        let row = self.import(row);
+        let row = self.import(row)?;
         run_now(py, async {
             match row.and_then(Imported::owned) {
                 Ok(row) => writer.push_row(row).await,

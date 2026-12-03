@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import json
+import logging
 import operator
 import time
 from collections.abc import Callable, Sequence
@@ -10,12 +11,24 @@ from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, overload
 
 import pandas as pd
 import pyarrow as pa
+from mosaicolabs import Message as SdkMessage
 from mosaicolabs import SerializationFormat, Serializable, Session, SessionLevelErrorPolicy, Unmodeled
 
 from . import _core
 from ._errors import InvalidArgumentError, MosaicoError, OntologyMismatchError, SchemaError, StreamClosedError
 from ._generic import class_for, spec_for
-from ._schema import SPECS, OntologySpec, check_ontology, conform, fill, is_int64, schema_problem, served_schema
+from ._schema import (
+    SPECS,
+    OntologySpec,
+    check_ontology,
+    conform,
+    extra_field,
+    fill,
+    is_int64,
+    optional_int64,
+    schema_problem,
+    served_schema,
+)
 from ._views import Usage, columns
 
 if TYPE_CHECKING:
@@ -36,11 +49,20 @@ def _user_metadata(raw: str | None) -> dict[str, Any]:
     return {} if value is None else value
 
 
+_log = logging.getLogger("mosaicolabs.reader")
+
+
+def _log_skipped(core: _core.SequenceHandler) -> None:
+    for error in core.skipped_topics:
+        _log.error("Skipping invalid topic endpoint, err: '%s'", error)
+
+
 class SequenceHandler:
     def __init__(self, client: _core.Client, core: _core.SequenceHandler) -> None:
         self._client = client
         self._core = core
         self._metadata: tuple[_core.SequenceHandler, dict[str, Any]] | None = None
+        _log_skipped(core)
 
     @property
     def name(self) -> str:
@@ -98,18 +120,15 @@ class SequenceHandler:
     ) -> SequenceDataStreamer:
         if isinstance(topics, str):
             raise InvalidArgumentError(f"topics must be a list of names or TopicHandler objects, not {topics!r}")
-        start = _bound("start_timestamp_ns", start_timestamp_ns)
-        end = _bound("end_timestamp_ns", end_timestamp_ns)
+        start = optional_int64("start_timestamp_ns", start_timestamp_ns)
+        end = optional_int64("end_timestamp_ns", end_timestamp_ns)
         handlers: list[TopicHandler[Any]] = []
         for topic in topics or self._core.topics:
             if isinstance(topic, TopicHandler):
                 handlers.append(topic)
             elif isinstance(topic, str):
                 core = self._core.topic_handler(topic)
-                ontology = Serializable._get_class_type(core.ontology_tag)
-                if ontology is None or issubclass(ontology, Unmodeled):
-                    ontology = Unmodeled
-                handlers.append(TopicHandler(core, ontology))
+                handlers.append(TopicHandler(core, tag_class(core.ontology_tag), explicit=False))
             else:
                 raise InvalidArgumentError(f"topics must hold names or TopicHandler objects, not {topic!r}")
         stream = self._core.get_window_streamer([h._core for h in handlers], start, end, True)
@@ -130,12 +149,23 @@ class SequenceHandler:
 
     def reload(self) -> None:
         self._core = self._core.reload()
+        _log_skipped(self._core)
 
     def close(self) -> None:
         self._core.close()
 
 
+def tag_class(tag: str) -> type[Serializable]:
+    ontology = Serializable._get_class_type(tag)
+    if ontology is None or issubclass(ontology, Unmodeled):
+        return Unmodeled
+    return ontology
+
+
 def open_topic(open_core: Callable[[], _core.TopicHandler], ontology_type: type[T]) -> TopicHandler[T]:
+    if ontology_type is Serializable:
+        core = open_core()
+        return TopicHandler(core, tag_class(core.ontology_tag), explicit=False)  # pyright: ignore[reportReturnType]
     ontology = check_ontology(ontology_type)
     core = open_core()
     tag = core.ontology_tag
@@ -154,10 +184,11 @@ def open_topic(open_core: Callable[[], _core.TopicHandler], ontology_type: type[
 
 
 class TopicHandler(Generic[T]):
-    def __init__(self, core: _core.TopicHandler, ontology: type[T]) -> None:
+    def __init__(self, core: _core.TopicHandler, ontology: type[T], *, explicit: bool = True) -> None:
         self._core = core
         self._ontology = ontology
-        self._resolved: type[Serializable] | None = None if ontology is Unmodeled else ontology
+        self._explicit = explicit
+        self._resolved: type[Serializable] | None = None
 
     def __repr__(self) -> str:
         return f"TopicHandler({self.sequence_name!r}, {self.name!r}, {self._ontology.__name__})"
@@ -183,8 +214,12 @@ class TopicHandler(Generic[T]):
         if resolved is None:
             payload = self.ontology_schema
             if len(payload) == 0:
-                return Unmodeled  # pyright: ignore[reportReturnType]
-            resolved = self._resolved = class_for(self.ontology_tag, payload, self._format())
+                return self._ontology
+            try:
+                resolved = self._pick(pa.schema([pa.field("timestamp_ns", pa.int64(), False), *payload]))
+            except SchemaError:
+                return self._ontology
+            self._resolved = resolved
         return resolved  # pyright: ignore[reportReturnType]
 
     @functools.cached_property
@@ -270,18 +305,13 @@ class TopicHandler(Generic[T]):
             table = table.flatten()
         if dtype_backend == "pyarrow":
             return table.to_pandas(types_mapper=pd.ArrowDtype)
-        for i, field in enumerate(table.schema):
-            column = table.column(i)
-            if _is_string(field.type) and column.num_chunks:
-                copy = pa.chunked_array([pa.concat_arrays([chunk]) for chunk in column.chunks], field.type)
-                table = table.set_column(i, field, copy)
-        return table.to_pandas()
+        return detached(table).to_pandas()
 
     def close(self) -> None:
         self._core.close()
 
     def _stream(self, start: int | None, end: int | None, join: bool = False) -> _core.BatchStream:
-        return self._core.get_batch_streamer(_bound("start_timestamp_ns", start), _bound("end_timestamp_ns", end), join)
+        return self._core.get_batch_streamer(optional_int64("start_timestamp_ns", start), optional_int64("end_timestamp_ns", end), join)
 
     def _open(self, start: int | None, end: int | None) -> tuple[_core.BatchStream, pa.Schema, pa.Schema]:
         stream = self._stream(start, end)
@@ -306,19 +336,24 @@ class TopicHandler(Generic[T]):
             ontology = self._resolved or self._ontology
             expected = served_schema(ontology)
             return _TopicReader(spec_for(ontology), expected, expected)
+        ontology = self._resolved = self._pick(schema)
+        spec = SPECS.get(ontology)
+        if spec is not None:
+            return _TopicReader(spec, schema, conform(spec.schema, schema))
+        return _TopicReader(spec_for(ontology), schema, schema)
+
+    def _pick(self, schema: pa.Schema) -> type[Serializable]:
         spec = SPECS.get(self._ontology)
         if spec is not None:
             problem = schema_problem(spec, schema)
-            if problem is not None:
+            if problem is None and extra_field(spec, schema) is None:
+                return self._ontology
+            if problem is not None and self._explicit:
                 raise SchemaError(
                     f"topic '{self.sequence_name}{self.name}' does not match {self._ontology.__name__}: {problem}"
                 )
-            return _TopicReader(spec, schema, conform(spec.schema, schema))
         payload = pa.struct([f for f in schema if f.name != "timestamp_ns"])
-        ontology = class_for(self.ontology_tag, payload, self._format())
-        if self._resolved is None:
-            self._resolved = ontology
-        return _TopicReader(spec_for(ontology), schema, schema)
+        return class_for(self.ontology_tag, payload, self._format())
 
     def _format(self) -> SerializationFormat | None:
         try:
@@ -327,16 +362,28 @@ class TopicHandler(Generic[T]):
             return None
 
 
-def _bound(label: str, value: Any) -> int | None:
-    if value is None:
-        return None
-    if not is_int64(value):
-        raise InvalidArgumentError(f"'{label}' must be an int64 or None, got {value!r}")
-    return operator.index(value)
-
-
 def _is_string(t: pa.DataType) -> bool:
     return pa.types.is_string(t) or pa.types.is_large_string(t) or pa.types.is_string_view(t)
+
+
+def _pins(t: pa.DataType) -> bool:
+    return (
+        _is_string(t)
+        or pa.types.is_list(t)
+        or pa.types.is_large_list(t)
+        or pa.types.is_fixed_size_list(t)
+        or pa.types.is_list_view(t)
+        or pa.types.is_large_list_view(t)
+    )
+
+
+def detached(table: pa.Table) -> pa.Table:
+    for i, field in enumerate(table.schema):
+        column = table.column(i)
+        if _pins(field.type) and column.num_chunks:
+            copy = pa.chunked_array([pa.concat_arrays([chunk]) for chunk in column.chunks], field.type)
+            table = table.set_column(i, field, copy)
+    return table
 
 
 def _import(raw: _core.RawBatch, schema: pa.Schema) -> pa.RecordBatch:
@@ -430,7 +477,7 @@ class TopicDataStreamer(Generic[T]):
         if i >= self._n:
             self._load()
             i = 0
-        msg = Message(self._ts[i], self._view(self._cols, i), self._spec)
+        msg = Message(self._ts[i], self._view(self._cols, i), _spec=self._spec)
         self._i = i + 1
         return msg
 
@@ -531,7 +578,7 @@ class SequenceDataStreamer:
             pos = 0
         k = self._order[pos]
         i = self._rows[k]
-        msg = Message(self._ts[k][i], self._views[k](self._cols[k], i), self._specs[k])
+        msg = Message(self._ts[k][i], self._views[k](self._cols[k], i), _spec=self._specs[k])
         self._pos = pos + 1
         self._rows[k] = i + 1
         return self._handlers[k], msg
@@ -599,15 +646,26 @@ class Message(Generic[T]):
     timestamp_ns: int
     data: Any
 
-    def __init__(self, timestamp_ns: int, data: Any, spec: OntologySpec | None = None) -> None:
-        if spec is None and not isinstance(data, Serializable):
-            raise InvalidArgumentError(f"message data must be an ontology object, not {type(data).__name__}")
+    def __init__(self, timestamp_ns: int, data: Any, *, _spec: OntologySpec | None = None) -> None:
+        if _spec is None:
+            if not isinstance(data, Serializable):
+                raise InvalidArgumentError(f"message data must be an ontology object, not {type(data).__name__}")
+            if not is_int64(timestamp_ns):
+                raise InvalidArgumentError(f"'timestamp_ns' must be an int64, got {timestamp_ns!r}")
+            timestamp_ns = operator.index(timestamp_ns)
         self.timestamp_ns = timestamp_ns
         self.data = data
-        self._spec = spec
+        self._spec = _spec
 
     def __repr__(self) -> str:
         return f"Message(timestamp_ns={self.timestamp_ns}, data={self.data!r})"
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Message):
+            return self.timestamp_ns == other.timestamp_ns and self.get_data() == other.get_data()
+        if isinstance(other, SdkMessage):
+            return self.timestamp_ns == other.timestamp_ns and self.get_data() == other.data
+        return NotImplemented
 
     @overload
     def get_data(self) -> T: ...

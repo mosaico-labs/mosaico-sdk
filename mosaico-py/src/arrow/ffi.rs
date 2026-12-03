@@ -12,6 +12,7 @@ use arrow_array::{Array, RecordBatch, RecordBatchReader, StructArray, make_array
 use arrow_data::ArrayData;
 use arrow_schema::ffi::FFI_ArrowSchema;
 use arrow_schema::{ArrowError, DataType, Schema, SchemaRef, UnionMode};
+use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
 use pyo3::types::{PyCapsule, PyCapsuleMethods, PyTuple};
 
@@ -162,14 +163,25 @@ impl Imported {
 pub(crate) fn import_batch(
     object: &Bound<'_, PyAny>,
     known: Option<Arc<KnownSchema>>,
+) -> PyResult<Result<Imported, String>> {
+    let pair = match object.call_method0("__arrow_c_array__") {
+        Ok(pair) => pair,
+        Err(e) if !e.is_instance_of::<PyException>(object.py()) => return Err(e),
+        Err(e) => {
+            let kind = object.get_type().name().map(|n| n.to_string());
+            return Ok(Err(format!(
+                "expected an Arrow record batch, got {}: {e}",
+                kind.unwrap_or_default()
+            )));
+        }
+    };
+    Ok(import_pair(&pair, known))
+}
+
+fn import_pair(
+    pair: &Bound<'_, PyAny>,
+    known: Option<Arc<KnownSchema>>,
 ) -> Result<Imported, String> {
-    let pair = object.call_method0("__arrow_c_array__").map_err(|e| {
-        let kind = object.get_type().name().map(|n| n.to_string());
-        format!(
-            "expected an Arrow record batch, got {}: {e}",
-            kind.unwrap_or_default()
-        )
-    })?;
     let (schema, array) = pair
         .extract::<(Bound<'_, PyAny>, Bound<'_, PyAny>)>()
         .map_err(|e: PyErr| e.to_string())?;

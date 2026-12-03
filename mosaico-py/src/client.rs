@@ -1,6 +1,6 @@
 use mosaico_core::{
-    Compression, ConnectOptions, Notification, PageStart, SequenceCursor, SequenceOrder,
-    SessionLevelErrorPolicy,
+    Compression, ConnectOptions, Interrupter, Notification, PageStart, SequenceCursor,
+    SequenceOrder, SessionLevelErrorPolicy,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
@@ -8,8 +8,8 @@ use pyo3::types::PyBytes;
 use crate::errors::{invalid, parse_seconds, sequence_error, to_py};
 use crate::query::{self, CatalogEntry, DataEntry, ResponseTopic};
 use crate::read::{SequenceHandler, TopicHandler};
-use crate::runtime::{ProcessBound, run, wait};
-use crate::write::{SequenceWriter, user_metadata};
+use crate::runtime::{ProcessBound, run, wait, wait_closing};
+use crate::write::{Opened, opened, user_metadata};
 
 #[pyclass(frozen, module = "mosaico_rs._core")]
 pub(crate) struct Client(ProcessBound<mosaico_core::MosaicoClient>);
@@ -22,7 +22,7 @@ impl Client {
     fn connect(
         py: Python<'_>,
         host: &str,
-        port: i64,
+        port: u16,
         timeout: f64,
         tls: bool,
         tls_cert: Option<&[u8]>,
@@ -31,10 +31,6 @@ impl Client {
         read_window_size: Option<i64>,
         max_streams_per_connection: Option<i64>,
     ) -> PyResult<Self> {
-        let port = u16::try_from(port)
-            .ok()
-            .filter(|&port| port != 0)
-            .ok_or_else(|| invalid(format!("invalid port {port}: expected 1-65535")))?;
         let compression = match compression {
             None => Compression::None,
             Some("lz4") => Compression::Lz4,
@@ -96,9 +92,10 @@ impl Client {
         Ok(self.0.get()?.info().max_batch_size_bytes())
     }
 
-    fn close(&self) -> PyResult<()> {
-        self.0.get()?.close();
-        Ok(())
+    fn close(&self) {
+        if let Some(client) = self.0.here() {
+            client.close();
+        }
     }
 
     fn sequence_handler(&self, py: Python<'_>, name: &str) -> PyResult<SequenceHandler> {
@@ -120,25 +117,19 @@ impl Client {
         name: &str,
         metadata: Option<&str>,
         on_error: &str,
-    ) -> PyResult<SequenceWriter> {
+    ) -> PyResult<Opened> {
         let metadata = user_metadata(metadata)?;
         let client = self.0.get()?;
         let policy = session_policy(on_error)?;
-        let writer = wait(py, client.sequence_create(name, metadata.as_ref(), policy))?
-            .map_err(sequence_error)?;
-        Ok(SequenceWriter::new(writer))
+        let created = client.sequence_create(name, metadata.as_ref(), policy);
+        opened(py, wait_closing(py, created, &Interrupter::new())?)
     }
 
-    fn sequence_update(
-        &self,
-        py: Python<'_>,
-        name: &str,
-        on_error: &str,
-    ) -> PyResult<SequenceWriter> {
+    fn sequence_update(&self, py: Python<'_>, name: &str, on_error: &str) -> PyResult<Opened> {
         let client = self.0.get()?;
         let policy = session_policy(on_error)?;
-        let writer = wait(py, client.sequence_update(name, policy))?.map_err(sequence_error)?;
-        Ok(SequenceWriter::new(writer))
+        let updated = client.sequence_update(name, policy);
+        opened(py, wait_closing(py, updated, &Interrupter::new())?)
     }
 
     fn list_sequences(&self, py: Python<'_>) -> PyResult<Vec<String>> {
@@ -266,15 +257,15 @@ impl Client {
     }
 }
 
-type NotificationTuple = (String, Option<String>, String, String, String);
+type NotificationTuple = (String, Option<String>, String, String, i64);
 
 fn tuple(notification: Notification) -> NotificationTuple {
     (
         notification.sequence_name,
         notification.topic_name,
-        notification.kind,
+        notification.kind.as_str().to_owned(),
         notification.message,
-        notification.created_at,
+        notification.created_timestamp.as_ns(),
     )
 }
 

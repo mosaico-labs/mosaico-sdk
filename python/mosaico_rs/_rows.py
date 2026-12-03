@@ -113,7 +113,7 @@ def _fix_of(t: pa.DataType) -> Fix | None:
 
         return struct
     if isinstance(t, pa.MapType):
-        return _fix_any
+        return _map_copy(_fix_of(t.item_type))
     if isinstance(t, LISTS):
         return _list_copy(_copy_of(t.value_type))
     return None
@@ -142,13 +142,10 @@ def _list_copy(item: Fix | None) -> Fix:
     return lambda v: [None if x is None else item(x) for x in v]
 
 
-def _fix_any(v: Any) -> Any:
-    if isinstance(v, dict):
-        out = {k: _fix_any(x) for k, x in v.items()}
-        return None if all(x is None for x in out.values()) else out
-    if isinstance(v, list):
-        return [_copy_any(x) for x in v]
-    return v
+def _map_copy(item: Fix | None) -> Fix:
+    if item is None:
+        return dict
+    return lambda d: {k: None if x is None else item(x) for k, x in d.items()}
 
 
 def _copy_any(v: Any) -> Any:

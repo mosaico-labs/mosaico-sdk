@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use arrow_array::{Array, Int64Array, RecordBatch};
@@ -156,6 +156,14 @@ impl Shown {
                 current.read += 1;
             }
         }
+        for slot in &mut self.topics {
+            if slot
+                .as_ref()
+                .is_some_and(|current| current.read >= current.part.batch.num_rows())
+            {
+                *slot = None;
+            }
+        }
     }
 }
 
@@ -212,18 +220,28 @@ impl Joinable for Merged {
 
 type Held<T> = (Result<T>, usize, Option<OwnedSemaphorePermit>);
 
+#[derive(Default)]
+struct BusyState {
+    state: AtomicU8,
+    ahead: AtomicBool,
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct Busy(Arc<AtomicU8>);
+pub(crate) struct Busy(Arc<BusyState>);
 
 impl Busy {
     fn set(&self, state: u8) {
-        self.0.store(state, Ordering::Release);
+        self.0.state.store(state, Ordering::Release);
+    }
+
+    pub(crate) fn ahead(&self) -> bool {
+        self.0.ahead.load(Ordering::Relaxed)
     }
 
     pub(crate) fn holds_open(&self) -> bool {
         let started = Instant::now();
         loop {
-            match self.0.load(Ordering::Acquire) {
+            match self.0.state.load(Ordering::Acquire) {
                 READING if started.elapsed() < SETTLE => {
                     std::thread::sleep(Duration::from_micros(50));
                 }
@@ -323,6 +341,7 @@ impl<T: Joinable> Ahead<T> {
     fn close(&mut self) {
         self.task.abort();
         self.items.close();
+        while self.items.try_recv().is_ok() {}
         self.peeked = None;
         self.failed = None;
     }
@@ -363,10 +382,11 @@ impl<S: Source> Feed<S> {
         self.busy.clone()
     }
 
-    pub(crate) fn into_direct(self) -> Option<S> {
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn into_direct(self) -> std::result::Result<S, Self> {
         match self.mode {
-            Mode::Direct(source) => Some(source),
-            Mode::Ahead(_) | Mode::Switching => None,
+            Mode::Direct(source) => Ok(source),
+            mode => Err(Self { mode, ..self }),
         }
     }
 
@@ -401,6 +421,7 @@ impl<S: Source> Feed<S> {
         };
         if let Mode::Direct(source) = std::mem::replace(&mut self.mode, Mode::Switching) {
             self.mode = Mode::Ahead(Ahead::spawn(runtime, source, self.busy.clone()));
+            self.busy.0.ahead.store(true, Ordering::Relaxed);
         }
     }
 
@@ -410,6 +431,7 @@ impl<S: Source> Feed<S> {
             Mode::Ahead(ahead) => ahead.close(),
             Mode::Switching => {}
         }
+        self.state = Default::default();
         self.busy.set(IDLE);
     }
 }

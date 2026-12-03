@@ -50,6 +50,8 @@ _SDK_AGGREGATORS = {
     query_pb2.AGGREGATOR_LAST: "last",
     query_pb2.AGGREGATOR_RATE: "rate",
 }
+_OPERATOR_NAMES = tuple(_SDK_OPERATORS.values())
+_AGGREGATOR_NAMES = tuple(_SDK_AGGREGATORS.values())
 _SDK_EXPRESSIONS: dict[str, type[_QueryExpression]] = {
     "ontology": _QueryCatalogExpression,
     "topic": _QueryTopicExpression,
@@ -68,6 +70,12 @@ class QueryExpression:
         aggregator: str | None = None,
         scope: str = "ontology",
     ) -> None:
+        if op not in _OPERATOR_NAMES:
+            raise InvalidArgumentError(f"unknown query operator {op!r}, expected one of {', '.join(_OPERATOR_NAMES)}")
+        if aggregator is not None and aggregator not in _AGGREGATOR_NAMES:
+            raise InvalidArgumentError(
+                f"unknown aggregator {aggregator!r}, expected one of {', '.join(_AGGREGATOR_NAMES)}"
+            )
         self.key = key
         self.op = op
         self.value = value
@@ -332,7 +340,7 @@ class QueryableBool(_Field):
         return self._aggregate("min")
 
 
-def _metadata(op: str, value: Any) -> tuple[str, Any]:
+def _metadata_condition(op: str, value: Any) -> tuple[str, Any]:
     owner = "with_user_metadata"
     if op in ("eq", "neq"):
         _check_types(owner, value, _SCALARS)
@@ -398,7 +406,7 @@ class _CatalogQuery:
         if len(operator_kwargs) != 1:
             raise InvalidArgumentError("'with_user_metadata' accepts exactly one operator key.")
         ((op, value),) = operator_kwargs.items()
-        name, operand = _metadata(op, value)
+        name, operand = _metadata_condition(op, value)
         return self._with(f"user_metadata.{key}", name, operand)
 
     def with_name(self, name: str) -> Any:
@@ -656,7 +664,7 @@ class QueryResponseItemSequence:
 
 
 class QueryResponseItemTopic:
-    __slots__ = ("_core", "locator", "ontology_tag", "name")
+    __slots__ = ("_core", "locator", "ontology_tag", "name", "sequence_name")
     DEFAULT_CLUSTERING_DT: ClassVar[int] = 0
 
     def __init__(self, core: _core.ResponseTopic) -> None:
@@ -664,6 +672,7 @@ class QueryResponseItemTopic:
         self.locator: str = core.locator
         self.ontology_tag: str = core.ontology_tag
         self.name: str = core.name
+        self.sequence_name: str = core.sequence_name
 
     def clusterize(
         self,

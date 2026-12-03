@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import datetime
 import enum
 import re
 from collections.abc import Callable, Iterable
 from types import MappingProxyType
-from typing import Any, ClassVar, SupportsIndex, final
+from typing import Any, ClassVar, SupportsIndex, cast, final
 
 import pyarrow as pa
 from mosaicolabs import IMU, CompressedImage, Header, Image, ImageFormat, Quaternion, Time, Vector3d
@@ -242,7 +243,7 @@ def unknown(kind: type[enum.Enum], value: Any, columns: Columns, name: str, row:
     )
 
 
-def _image_format(columns: Columns, row: int) -> ImageFormat:
+def _read_format(columns: Columns, row: int) -> ImageFormat:
     value = _required(columns, "format", row)
     try:
         return ImageFormat(value)
@@ -250,7 +251,7 @@ def _image_format(columns: Columns, row: int) -> ImageFormat:
         raise unknown(ImageFormat, value, columns, "format", row) from None
 
 
-def _struct(parent: Columns, name: str, row: int) -> Columns | None:
+def _child(parent: Columns, name: str, row: int) -> Columns | None:
     child: Columns = getattr(parent, name)
     valid = child._valid
     return child if valid is None or valid[row] else None
@@ -304,6 +305,18 @@ class TimeView(_View):
             raise _null(self._c, "nanoseconds", self._i)
         return value
 
+    def to_float(self) -> float:
+        return Time.to_float(cast(Any, self))
+
+    def to_nanoseconds(self) -> int:
+        return Time.to_nanoseconds(cast(Any, self))
+
+    def to_milliseconds(self) -> int:
+        return Time.to_milliseconds(cast(Any, self))
+
+    def to_datetime(self) -> datetime.datetime:
+        return Time.to_datetime(cast(Any, self))
+
 
 @final
 class HeaderView(_View):
@@ -316,7 +329,7 @@ class HeaderView(_View):
 
     @property
     def timestamp(self) -> TimeView | None:
-        c = _struct(self._c, "timestamp", self._i)
+        c = _child(self._c, "timestamp", self._i)
         return None if c is None else TimeView(c, self._i)
 
     @property
@@ -358,7 +371,7 @@ class _VectorView(_View):
 
     @property
     def header(self) -> HeaderView | None:
-        c = _struct(self._c, "header", self._i)
+        c = _child(self._c, "header", self._i)
         return None if c is None else HeaderView(c, self._i)
 
     @property
@@ -417,12 +430,12 @@ class IMUView(_View):
 
     @property
     def orientation(self) -> QuaternionView | None:
-        c = _struct(self._c, "orientation", self._i)
+        c = _child(self._c, "orientation", self._i)
         return None if c is None else QuaternionView(c, self._i)
 
     @property
     def header(self) -> HeaderView | None:
-        c = _struct(self._c, "header", self._i)
+        c = _child(self._c, "header", self._i)
         return None if c is None else HeaderView(c, self._i)
 
 
@@ -441,7 +454,7 @@ class ImageView(_View):
 
     @property
     def header(self) -> HeaderView | None:
-        c = _struct(self._c, "header", self._i)
+        c = _child(self._c, "header", self._i)
         return None if c is None else HeaderView(c, self._i)
 
     @property
@@ -450,7 +463,7 @@ class ImageView(_View):
 
     @property
     def format(self) -> ImageFormat:
-        return _image_format(self._c, self._i)
+        return _read_format(self._c, self._i)
 
     @property
     def width(self) -> int:
@@ -488,7 +501,7 @@ class CompressedImageView(_View):
 
     @property
     def header(self) -> HeaderView | None:
-        c = _struct(self._c, "header", self._i)
+        c = _child(self._c, "header", self._i)
         return None if c is None else HeaderView(c, self._i)
 
     @property
@@ -497,7 +510,7 @@ class CompressedImageView(_View):
 
     @property
     def format(self) -> ImageFormat:
-        return _image_format(self._c, self._i)
+        return _read_format(self._c, self._i)
 
 
 def _time(v: TimeView | None) -> Time | None:

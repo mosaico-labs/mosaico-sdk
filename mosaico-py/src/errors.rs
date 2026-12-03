@@ -50,6 +50,11 @@ pub(crate) fn parse_seconds(name: &str, seconds: f64) -> PyResult<Duration> {
             "{name} must be a positive number of seconds, got {seconds:?}"
         )));
     }
-    Duration::try_from_secs_f64(seconds)
-        .map_err(|_| invalid(format!("{name} too large: {seconds:?} s")))
+    match Duration::try_from_secs_f64(seconds) {
+        Ok(duration) if duration.is_zero() => Err(invalid(format!(
+            "{name} must be at least 1 ns, got {seconds:?}"
+        ))),
+        Ok(duration) => Ok(duration),
+        Err(_) => Err(invalid(format!("{name} too large: {seconds:?} s"))),
+    }
 }

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import threading
 from collections.abc import Iterator
 from types import TracebackType
@@ -18,12 +19,14 @@ from mosaicolabs import (
     SessionStatus,
     TopicLevelErrorPolicy,
     TopicWriterStatus,
+    Unmodeled,
 )
 
 from . import _core
 from ._errors import InvalidArgumentError, TopicNotFoundError
 from ._reader import Message as ReadMessage
-from ._schema import check_ontology, is_int64, wire_schema
+from ._reader import TopicBatchStreamer
+from ._schema import check_ontology, is_int64, optional_int64, wire_schema
 
 _TERMINAL = (TopicWriterStatus.Finalized, TopicWriterStatus.FinalizedWithError)
 _RECORD_KINDS: dict[type[Serializable], str] = {
@@ -31,10 +34,10 @@ _RECORD_KINDS: dict[type[Serializable], str] = {
     Image: "image",
     CompressedImage: "compressed_image",
 }
-_log = logging.getLogger(__name__)
+_log = logging.getLogger("mosaicolabs.writer")
 
 
-def _metadata(metadata: dict[str, Any] | None) -> str | None:
+def _metadata_json(metadata: dict[str, Any] | None) -> str | None:
     if metadata is None:
         return None
     if not isinstance(metadata, dict):
@@ -70,8 +73,9 @@ class _SessionWriter:
         self._status = SessionStatus.Null
         self._topics: dict[str, TopicWriter] = {}
         self._lock = threading.RLock()
+        self._pid = os.getpid()
 
-    def _open(self) -> _core.SequenceWriter:
+    def _open(self) -> tuple[_core.SequenceWriter | None, BaseException | None]:
         raise NotImplementedError
 
     @property
@@ -90,9 +94,17 @@ class _SessionWriter:
     def __enter__(self) -> _SessionWriter:
         if self._status is not SessionStatus.Null:
             raise RuntimeError(f"the write session of '{self._name}' was already started")
-        self._core = self._open()
-        self._locator = self._core.session_locator
+        core, signal = self._open()
+        if core is None:
+            self._status = SessionStatus.Error
+            _log.error("the write session of '%s' may have been left open on the server%s", self._name, self._check())
+            raise signal or KeyboardInterrupt()
+        self._core = core
+        self._locator = core.session_locator
         self._status = SessionStatus.Pending
+        if signal is not None:
+            self.__exit__(type(signal), signal, signal.__traceback__)
+            raise signal
         return self
 
     def __exit__(
@@ -112,11 +124,13 @@ class _SessionWriter:
                 topics = list(self._topics.values())
             for topic in topics:
                 topic._warn_dropped()
-            if core.left_open:
+            if core.left_open_uncertain:
+                _log.error("the write session '%s' may have been left open on the server%s", self._locator, self._check())
+            elif core.left_open:
                 _log.error("the write session '%s' was left open on the server%s", self._locator, self._cleanup())
 
     def __del__(self) -> None:
-        if getattr(self, "_status", None) is SessionStatus.Pending:
+        if getattr(self, "_status", None) is SessionStatus.Pending and getattr(self, "_pid", None) == os.getpid():
             _log.warning(
                 "the write session '%s' was never closed and stays open on the server%s",
                 self._locator,
@@ -128,7 +142,10 @@ class _SessionWriter:
         try:
             core.abort(str(exc) or type(exc).__name__, isinstance(exc, KeyboardInterrupt))
         except Exception as e:
-            _log.error("cannot abort the write session of '%s': %s", self._name, e)
+            if core.left_open:
+                _log.error("cannot abort the write session of '%s': %s", self._name, e)
+            else:
+                _log.error("the write session of '%s' was closed, but its error was not reported: %s", self._name, e)
 
     def _finish(self, core: _core.SequenceWriter) -> None:
         try:
@@ -143,6 +160,9 @@ class _SessionWriter:
     def _cleanup(self) -> str:
         return ""
 
+    def _check(self) -> str:
+        return ""
+
     def _entered(self) -> _core.SequenceWriter:
         if self._core is None or self._status is not SessionStatus.Pending:
             raise RuntimeError(f"the write session of '{self._name}' must be used inside its 'with' block")
@@ -155,12 +175,17 @@ class _SessionWriter:
     def topic_create(
         self,
         topic_name: str,
-        metadata: dict[str, Any],
+        metadata: dict[str, Any] | None,
         ontology_type: type[Serializable],
         on_error: TopicLevelErrorPolicy = TopicLevelErrorPolicy.Raise,
     ) -> TopicWriter:
         core = self._entered()
         ontology = check_ontology(ontology_type)
+        if ontology is Unmodeled:
+            raise InvalidArgumentError(
+                "Unmodeled has no fields, so its topic would keep only the timestamps: "
+                "pass the class of the data, such as msg.ontology_type()"
+            )
         schema = wire_schema(ontology)
         policy = TopicLevelErrorPolicy(on_error.value)
         tag = ontology.__ontology_tag__
@@ -170,7 +195,7 @@ class _SessionWriter:
             tag,
             ontology.__serialization_format__.value,
             schema,
-            _metadata(metadata),
+            _metadata_json(metadata),
             policy.value,
         )
         topic = TopicWriter(writer, ontology, schema)
@@ -203,22 +228,28 @@ class SequenceWriter(_SessionWriter):
         self,
         client: _core.Client,
         name: str,
-        metadata: dict[str, Any],
+        metadata: dict[str, Any] | None,
         on_error: SessionLevelErrorPolicy,
     ) -> None:
         _core.check_sequence_name(name)
         super().__init__(client, name, on_error)
-        self._metadata = _metadata(metadata)
+        self._metadata = _metadata_json(metadata)
 
     def __enter__(self) -> SequenceWriter:
         super().__enter__()
         return self
 
-    def _open(self) -> _core.SequenceWriter:
+    def _open(self) -> tuple[_core.SequenceWriter | None, BaseException | None]:
         return self._client.sequence_create(self._name, self._metadata, self._on_error.value)
 
     def _cleanup(self) -> str:
         return f": delete it with sequence_delete('{self._name}')"
+
+    def _check(self) -> str:
+        return (
+            f"; if its sessions are not locked (sequence_handler('{self._name}').sessions), "
+            f"delete it with sequence_delete('{self._name}')"
+        )
 
 
 class SequenceUpdater(_SessionWriter):
@@ -226,7 +257,7 @@ class SequenceUpdater(_SessionWriter):
         super().__enter__()
         return self
 
-    def _open(self) -> _core.SequenceWriter:
+    def _open(self) -> tuple[_core.SequenceWriter | None, BaseException | None]:
         return self._client.sequence_update(self._name, self._on_error.value)
 
 
@@ -267,6 +298,10 @@ class TopicWriter:
         return self._core.name
 
     @property
+    def ontology_tag(self) -> str:
+        return self._core.ontology_tag
+
+    @property
     def ontology_type(self) -> type[Serializable]:
         return self._ontology
 
@@ -281,6 +316,16 @@ class TopicWriter:
     @property
     def is_active(self) -> bool:
         return self.status not in _TERMINAL
+
+    def __del__(self) -> None:
+        try:
+            active, name = self.is_active, self.name
+        except Exception:
+            return
+        if active:
+            _log.warning(
+                "TopicWriter '%s' destroyed without calling finalize(). Resources may not have been released properly.", name
+            )
 
     @property
     def dropped_record_count(self) -> int:
@@ -357,7 +402,10 @@ class TopicWriter:
 
     def _read_stream(self, stream: Any) -> Iterator[pa.RecordBatch]:
         try:
-            yield from pa.RecordBatchReader.from_stream(stream)
+            if isinstance(stream, TopicBatchStreamer):
+                yield from stream
+            else:
+                yield from pa.RecordBatchReader.from_stream(stream)
         except Exception as e:
             self._core.reject(str(e) or type(e).__name__)
             raise
@@ -394,4 +442,6 @@ class TopicWriter:
         max_rows: int | None = None,
         max_age: float | None = None,
     ) -> None:
-        self._core.set_flush_policy(max_bytes, max_rows, max_age)
+        self._core.set_flush_policy(
+            optional_int64("max_bytes", max_bytes), optional_int64("max_rows", max_rows), max_age
+        )
