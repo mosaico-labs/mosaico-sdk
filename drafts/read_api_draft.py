@@ -1,4 +1,5 @@
-from mosaicolabs import IMU, CompressedImage, MosaicoClient
+from mosaico_rs import MosaicoClient
+from mosaicolabs import IMU, CompressedImage
 
 with MosaicoClient.connect("localhost", 6726) as client:
     seq = client.sequence_handler("mission_alpha")
