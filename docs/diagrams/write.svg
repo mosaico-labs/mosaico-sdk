@@ -117,10 +117,10 @@
         <!-- boxes -->
         <g class="box" data-k="py" tabindex="0" role="button" aria-label="Python SDK"><rect x="40" y="40" width="440" height="58" rx="8"/>
           <text class="t1" x="56" y="64">Python SDK</text>
-          <text class="t2" x="56" y="84">exceptions · pandas · planned: codegen views · ml</text></g>
+          <text class="t2" x="56" y="84">exceptions · pandas · runtime views · ml</text></g>
         <g class="box" data-k="rs" tabindex="0" role="button" aria-label="Rust SDK"><rect x="520" y="40" width="440" height="58" rx="8"/>
           <text class="t1" x="536" y="64">Rust SDK</text>
-          <text class="t2" x="536" y="84">async API · Result · planned: blocking API · codegen</text></g>
+          <text class="t2" x="536" y="84">async API · Result</text></g>
 
         <g class="box o" data-k="client" tabindex="0" role="button" aria-label="MosaicoClient"><rect x="40" y="148" width="160" height="58" rx="8"/>
           <text class="t1" x="52" y="172">MosaicoClient</text><text class="t2" x="52" y="192">connect · query</text></g>
