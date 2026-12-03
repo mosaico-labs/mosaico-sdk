@@ -82,6 +82,62 @@ def touch(data, times: int) -> float:
     return float(total)
 
 
+TOUCH_ANY: dict = {}
+
+
+def pick(cls: type):
+    names = set(getattr(cls, "model_fields", None) or dir(cls))
+    if "transforms" in names:
+        return lambda d: d.transforms[0].translation.x
+    if "pose" in names:
+        return lambda d: d.pose.position.x
+    if "positions" in names:
+        return lambda d: d.positions[0]
+    if "voltage" in names:
+        return lambda d: d.voltage
+    if "distortion_model" in names:
+        return lambda d: float(d.width)
+    if "acceleration" in names:
+        return lambda d: d.acceleration.z
+    return lambda d: float(len(d.data))
+
+
+def touch_any(data) -> float:
+    f = TOUCH_ANY.get(type(data))
+    if f is None:
+        f = TOUCH_ANY[type(data)] = pick(type(data))
+    return f(data)
+
+
+def read_any(client_name: str, seq, topics: list[str], bounds, mode: str, check: bool, started: float, out: dict) -> None:
+    index = {name: i for i, name in enumerate(topics)}
+    rows = windows = 0
+    touched = 0.0
+    h = 0
+    objects = mode == "anyheavy" and client_name != "sdk"
+    for start, end in bounds:
+        if client_name == "sdk":
+            stream = seq.get_data_streamer(topics=topics, start_timestamp_ns=start, end_timestamp_ns=end)
+        else:
+            stream = seq.get_data_streamer(topics, start, end)
+        out.setdefault("open", time.perf_counter() - started)
+        for topic, msg in stream:
+            if "first" not in out:
+                out["first"] = time.perf_counter() - started
+            if check:
+                name = topic if client_name == "sdk" else topic.name
+                h = (h * 31 + msg.timestamp_ns + index[name]) % HASH_MOD
+            touched += touch_any(msg.get_data() if objects else msg.data)
+            rows += 1
+        if client_name != "sdk":
+            windows += stream._seen - 1
+    with LOCK:
+        out["rows"] = out.get("rows", 0) + rows
+        out["windows"] = out.get("windows", 0) + windows
+        out["touched"] = out.get("touched", 0.0) + touched
+        out["hash"] = str(h)
+
+
 def read(client_name: str, seq, topics: list[str], bounds, mode: str, check: bool, started: float, out: dict) -> None:
     index = {name: i for i, name in enumerate(topics)}
     rows = windows = 0
@@ -124,6 +180,8 @@ def main() -> None:
     client_name, port, sequence, topics, range_spec, mode, threads, check = sys.argv[1:9]
     topics_list = topics.split(",")
     check_run = check == "1"
+    import mosaicolabs.bridges.ros.data_ontology  # noqa: F401
+
     if client_name == "sdk":
         from mosaicolabs import MosaicoClient
     else:
@@ -144,7 +202,7 @@ def main() -> None:
 
     def work() -> None:
         try:
-            read(client_name, seq, topics_list, bounds, mode, check_run, started, out)
+            (read_any if mode.startswith("any") else read)(client_name, seq, topics_list, bounds, mode, check_run, started, out)
         except BaseException as e:
             errors.append(e)
 

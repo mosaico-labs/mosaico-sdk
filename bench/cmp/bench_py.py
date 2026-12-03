@@ -15,6 +15,20 @@ KINDS = {
     "image_noise_720p": ("Image", "/camera/image_raw"),
     "jpeg_720p": ("CompressedImage", "/camera/image_compressed"),
     "blob_mixed": ("CompressedImage", "/blob"),
+    "camera_info": ("CameraInfo", "/camera_info"),
+    "frame_transform": ("FrameTransform", "/tf"),
+    "robot_joint": ("RobotJoint", "/joint_states"),
+    "motion_state": ("MotionState", "/odom"),
+    "battery_state": ("BatteryState", "/battery"),
+    "string": ("String", "/log"),
+}
+TOUCH = {
+    "camera_info": lambda d: float(d.width),
+    "frame_transform": lambda d: d.transforms[0].translation.x,
+    "robot_joint": lambda d: d.positions[0],
+    "motion_state": lambda d: d.pose.position.x,
+    "battery_state": lambda d: d.voltage,
+    "string": lambda d: float(len(d.data)),
 }
 MULTI = [("imu", 200_000, "1000"), ("image_720p", 200, "1"), ("image_noise_720p", 200, "1"), ("jpeg_720p", 1_600, "8")]
 PORT = int(os.environ.get("MOSAICO_PORT", "6728"))
@@ -27,9 +41,10 @@ def load(kind: str, rows: int) -> pa.Table:
 
 
 def ontology(name: str):
-    import mosaicolabs
+    import mosaicolabs.bridges.ros.data_ontology  # noqa: F401
+    from mosaicolabs import Serializable
 
-    return getattr(mosaicolabs, name)
+    return Serializable._get_class_type(name)
 
 
 def connect(client_name: str):
@@ -69,6 +84,8 @@ def pushes(table: pa.Table, spec: str) -> list[tuple[pa.Array, pa.RecordBatch]]:
 def touch(kind: str, data) -> float:
     if kind.startswith("imu"):
         return data.acceleration.z
+    if kind in TOUCH:
+        return TOUCH[kind](data)
     return float(len(data.data))
 
 
@@ -217,7 +234,7 @@ def read(client_name: str, kind: str, sequence: str, op: str, bounds: list[str])
         if client_name == "sdk":
             handler = client.topic_handler(sequence, topic)
             assert handler is not None
-            if op not in ("rows", "windows", "decode-rows"):
+            if op not in ("rows", "windows", "objects", "decode-rows"):
                 raise SystemExit("the current SDK has no batch read")
             for start, end in ranges:
                 kwargs = {} if start is None else {"start_timestamp_ns": start, "end_timestamp_ns": end}
@@ -233,6 +250,10 @@ def read(client_name: str, kind: str, sequence: str, op: str, bounds: list[str])
                 if op in ("rows", "windows"):
                     for msg in handler.get_data_streamer(start, end):
                         acc += touch(kind, msg.data)
+                        count += 1
+                elif op == "objects":
+                    for msg in handler.get_data_streamer(start, end):
+                        acc += touch(kind, msg.get_data())
                         count += 1
                 elif op == "batches":
                     for b in handler.get_batch_streamer(start, end):

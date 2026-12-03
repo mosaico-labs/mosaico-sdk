@@ -28,7 +28,14 @@ CLASSES = {
     "image_noise_720p": "Image",
     "jpeg_720p": "CompressedImage",
     "blob_mixed": "CompressedImage",
+    "camera_info": "CameraInfo",
+    "frame_transform": "FrameTransform",
+    "robot_joint": "RobotJoint",
+    "motion_state": "MotionState",
+    "battery_state": "BatteryState",
+    "string": "String",
 }
+TYPE_KINDS = ["camera_info", "frame_transform", "robot_joint", "motion_state", "battery_state", "string"]
 TOPICS = {
     "imu": "/imu",
     "imu_random": "/imu",
@@ -37,6 +44,12 @@ TOPICS = {
     "image_noise_720p": "/camera/image_raw",
     "jpeg_720p": "/camera/image_compressed",
     "blob_mixed": "/blob",
+    "camera_info": "/camera_info",
+    "frame_transform": "/tf",
+    "robot_joint": "/joint_states",
+    "motion_state": "/odom",
+    "battery_state": "/battery",
+    "string": "/log",
 }
 MULTI = [("imu", 200_000), ("image_720p", 200), ("image_noise_720p", 200), ("jpeg_720p", 1_600)]
 RANDOM_BATCHES = {"rand_imu": (1, 10_000, 1_000_000), "rand_img": (1, 16, 200), "rand_blob": (1, 8, 300)}
@@ -81,6 +94,26 @@ READS = [
     ("blob_mixed", 300, "batches", None, ["rs", "rust"]),
 ]
 
+GLANCE_WRITES = [
+    ("imu", 100_000, "1", ["sdk-push", "rs-push", "rust-push"]),
+    ("jpeg_720p", 3_000, "1", ["sdk", "rs", "rust"]),
+    ("imu", 1_000_000, "1000", ["sdk", "rs", "rust"]),
+    ("image_720p", 200, "1", ["sdk-png", "rs-png", "rust-png"]),
+]
+
+GLANCE_READS = [
+    ("imu", 1_000_000, "rows", None, ["sdk", "rs", "rust"]),
+    ("imu", 1_000_000, "windows", "win_imu", ["sdk", "rs", "rust"]),
+]
+
+TYPE_WRITES = [(kind, 100_000, "1", ["sdk-push", "rs-push", "rust-push"]) for kind in TYPE_KINDS]
+
+TYPE_READS = [
+    read
+    for kind in TYPE_KINDS
+    for read in ((kind, 100_000, "rows", None, ["sdk", "rs", "rust"]), (kind, 100_000, "objects", None, ["rs", "rust"]))
+]
+
 DECODES = [
     ("image_720p", 200, "decode-rows", None, ["sdk", "rs", "rust"]),
     ("image_720p", 200, "decode-batches", None, ["rs", "rust"]),
@@ -89,6 +122,16 @@ DECODES = [
     ("image_480p", 200, "decode-batches", None, ["rs", "rust"]),
     ("image_480p", 200, "decode-table", None, ["rs", "rust"]),
 ]
+
+
+MODES = {
+    "all": (WRITES, READS),
+    "write": (WRITES, []),
+    "read": ([], READS),
+    "decode": ([], DECODES),
+    "glance": (GLANCE_WRITES, GLANCE_READS),
+    "types": (TYPE_WRITES, TYPE_READS),
+}
 
 
 def call(args: list[str]) -> dict:
@@ -169,6 +212,13 @@ def image_fingerprint(table: pa.Table, decode) -> tuple:
     return table.num_rows, digest.hexdigest(), meta
 
 
+def ontology(tag: str):
+    import mosaicolabs.bridges.ros.data_ontology  # noqa: F401
+    from mosaicolabs import Serializable
+
+    return Serializable._get_class_type(tag)
+
+
 def verify(client: m.MosaicoClient, kind: str, sequence: str, rows: int, png: bool = False) -> bool:
     import mosaicolabs
 
@@ -185,7 +235,9 @@ def verify(client: m.MosaicoClient, kind: str, sequence: str, rows: int, png: bo
             == fingerprint(source(k, n), k)
             for k, n in MULTI
         )
-    handler = client.topic_handler(sequence, TOPICS[kind], ontology_type=getattr(mosaicolabs, CLASSES[kind]))
+    handler = client.topic_handler(sequence, TOPICS[kind], ontology_type=ontology(CLASSES[kind]))
+    if kind in TYPE_KINDS:
+        return handler.to_arrow().to_pylist() == source(kind, rows).to_pylist()
     return fingerprint(handler.to_arrow(), kind) == fingerprint(source(kind, rows), kind)
 
 
@@ -217,12 +269,13 @@ def summarize(times: list[float]) -> dict:
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     only = sys.argv[1] if len(sys.argv) > 1 else "all"
+    writes, reads = MODES[only]
     expected_windows = write_specs()
     order = random.Random(7)
     results = []
     with m.MosaicoClient.connect("localhost", int(os.environ.get("MOSAICO_PORT", "6728"))) as client:
-        if only in ("all", "write"):
-            for kind, rows, spec, clients in WRITES:
+        if writes:
+            for kind, rows, spec, clients in writes:
                 times: dict[str, list[float]] = {c: [] for c in clients}
                 cpus: dict[str, list[float]] = {c: [] for c in clients}
                 checked: dict[str, bool] = {}
@@ -257,15 +310,15 @@ def main() -> None:
                         }
                     results.append(row)
                     print(json.dumps(row), flush=True)
-        if only in ("all", "read", "decode"):
+        if reads:
             sequences: dict[str, str] = {}
             png = only == "decode"
-            for kind, rows, op, window, clients in DECODES if png else READS:
+            for kind, rows, op, window, clients in reads:
                 if kind not in sequences:
                     if png:
                         out = call(write_cmd("rust-png", kind, rows, "32"))
                     else:
-                        out = call(write_cmd("rust", kind, rows, "1000" if kind.startswith("imu") else "1"))
+                        out = call(write_cmd("rust", kind, rows, "1000" if kind.startswith("imu") or kind in TYPE_KINDS else "1"))
                     sequences[kind] = out["sequence"]
                     assert verify(client, kind, sequences[kind], rows, png), kind
                 sequence = sequences[kind]

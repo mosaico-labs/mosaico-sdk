@@ -23,6 +23,7 @@ JPEG = {n: ",".join(["/imu"] + [f"/cam_{j}" for j in range(n)]) for n in (2, 4)}
 RAW = {n: ",".join(["/imu"] + [f"/raw_{j}" for j in range(n)]) for n in (2, 4)}
 RAW_ONLY = {k: ",".join(f"/raw_{j}" for j in range(k)) for k in (2, 4, 8)}
 R2B = ["r2b_galileo", "r2b_galileo2", "r2b_robotarm", "r2b_whitetunnel"]
+VIEWS = {"IMU", "Image", "CompressedImage", "CameraInfo", "FrameTransform", "RobotJoint", "MotionState", "BatteryState", "String"}
 
 
 def case(label, seq, topics, clients, ranges="-", threads=1, port=PORT, env=None):
@@ -72,12 +73,14 @@ def block_c() -> list[dict]:
     ]
 
 
-def r2b_topics(seq_name: str) -> str:
+def r2b_topics(seq_name: str, every: bool = False) -> str:
     import mosaico_rs as m
 
     with m.MosaicoClient.connect("localhost", R2B_PORT) as client:
         seq = client.sequence_handler(seq_name)
         tags = {t: seq._core.topic_handler(t).ontology_tag for t in seq.topics}
+    if every:
+        return ",".join(t for t in seq.topics if tags[t] in VIEWS)
     imu = [t for t in seq.topics if tags[t] == "IMU"]
     images = [t for t in seq.topics if tags[t] in ("Image", "CompressedImage")]
     return ",".join(imu + images)
@@ -90,6 +93,16 @@ def block_d() -> list[dict]:
         topics = r2b_topics(seq)
         cases.append(case(f"D {seq} full", seq, topics, clients, port=R2B_PORT))
         cases.append(case(f"D {seq} 5 s", seq, topics, clients, MID_5S, port=R2B_PORT))
+    return cases
+
+
+def block_f() -> list[dict]:
+    clients = ["sdk:any", "rs:any", "rs:anyheavy", "rust:light", "rust:heavy"]
+    cases = []
+    for seq in R2B:
+        topics = r2b_topics(seq, every=True)
+        cases.append(case(f"F {seq} all topics", seq, topics, clients, port=R2B_PORT))
+        cases.append(case(f"F {seq} all topics, 5 s", seq, topics, clients, MID_5S, port=R2B_PORT))
     return cases
 
 
@@ -195,7 +208,7 @@ def run_case(c: dict, order: random.Random) -> list[dict]:
 
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
-    blocks = {"B": block_b, "C": block_c, "D": block_d, "E": block_e}
+    blocks = {"B": block_b, "C": block_c, "D": block_d, "E": block_e, "F": block_f}
     wanted = sys.argv[1:] or list(blocks)
     order = random.Random(11)
     proxy = Proxy()
