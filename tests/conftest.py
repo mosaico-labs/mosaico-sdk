@@ -116,6 +116,7 @@ class Proxy:
         self._closed = threading.Event()
         self._sockets: list[socket.socket] = []
         self.reply_delay = 0.0
+        self.upstream: list[int] = []
         threading.Thread(target=self._accept, daemon=True).start()
 
     def hold_replies(self) -> None:
@@ -150,7 +151,9 @@ class Proxy:
                 return
             upstream = socket.create_connection(("localhost", self._port))
             self._sockets.extend((downstream, upstream))
-            threading.Thread(target=_pipe, args=(downstream, upstream, None), daemon=True).start()
+            threading.Thread(
+                target=_pipe, args=(downstream, upstream, None, None, self.upstream.append), daemon=True
+            ).start()
             threading.Thread(
                 target=_pipe, args=(upstream, downstream, self._replies, lambda: self.reply_delay), daemon=True
             ).start()
@@ -161,9 +164,12 @@ def _pipe(
     sink: socket.socket,
     gate: threading.Event | None,
     delay: Callable[[], float] | None = None,
+    count: Callable[[int], None] | None = None,
 ) -> None:
     try:
         while data := source.recv(1 << 16):
+            if count is not None:
+                count(len(data))
             if gate is not None:
                 gate.wait()
             if delay is not None and (pause := delay()):
