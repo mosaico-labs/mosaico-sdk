@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use futures::TryFutureExt;
 use futures::future::try_join_all;
+use futures::{StreamExt, TryFutureExt, TryStreamExt, stream};
 use prost::Message;
 use serde::de::DeserializeOwned;
 
@@ -14,7 +14,9 @@ use crate::metadata::{StoredMetadata, UserMetadata};
 use crate::read::merge_reader::{WINDOW_ROWS, check_topic_count};
 use crate::read::sequence_streamer::{SequenceDataStreamer, SequenceWindowStreamer};
 use crate::read::streamer::TopicBatchStreamer;
-use crate::read::topic::{TopicHandler, flight_info, topic_in_sequence};
+use crate::read::topic::{
+    INFO_CALLS, TopicHandler, endpoint_topic_name, flight_info, topic_in_sequence,
+};
 use crate::scope::Scope;
 use crate::time::{Timestamp, TimestampRange};
 
@@ -28,6 +30,13 @@ pub struct SessionInfo {
     pub locked: bool,
 }
 
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct SkippedTopic {
+    pub topic_name: Option<String>,
+    pub error: Error,
+}
+
 #[derive(Clone)]
 pub struct SequenceHandler {
     connection: Connection,
@@ -37,12 +46,28 @@ pub struct SequenceHandler {
     metadata: Arc<StoredMetadata>,
     sessions: Vec<SessionInfo>,
     topics: Vec<TopicHandler>,
+    skipped: Arc<[SkippedTopic]>,
+}
+
+impl std::fmt::Debug for SequenceHandler {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let topics: Vec<&str> = self.topics.iter().map(TopicHandler::name).collect();
+        f.debug_struct("SequenceHandler")
+            .field("name", &self.name)
+            .field("topics", &topics)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SequenceHandler {
     pub(crate) async fn open(connection: &Connection, name: &str) -> Result<Self> {
         let name = sequence_name(name)?;
-        Self::fetch(connection, connection.scope().child(), name).await
+        Self::fetch(
+            connection,
+            connection.scope().child("sequence handler"),
+            name,
+        )
+        .await
     }
 
     async fn fetch(connection: &Connection, scope: Scope, name: &str) -> Result<Self> {
@@ -76,11 +101,22 @@ impl SequenceHandler {
                 })
             })
             .collect::<Result<_>>()?;
-        let mut topics = info
-            .endpoint
-            .iter()
-            .map(|endpoint| TopicHandler::from_endpoint(connection, scope.child(), name, endpoint))
-            .collect::<Result<Vec<_>>>()?;
+        let mut topics = Vec::new();
+        let mut skipped = Vec::new();
+        for endpoint in &info.endpoint {
+            match TopicHandler::from_endpoint(
+                connection,
+                scope.child("topic handler"),
+                name,
+                endpoint,
+            ) {
+                Ok(topic) => topics.push(topic),
+                Err(error) => skipped.push(SkippedTopic {
+                    topic_name: endpoint_topic_name(endpoint, name),
+                    error,
+                }),
+            }
+        }
         topics.sort_by(|a, b| a.name().cmp(b.name()));
         Ok(Self {
             connection: connection.clone(),
@@ -90,6 +126,7 @@ impl SequenceHandler {
             metadata: Arc::new(metadata),
             sessions,
             topics,
+            skipped: skipped.into(),
         })
     }
 
@@ -123,6 +160,10 @@ impl SequenceHandler {
         self.topics.iter().map(|t| t.name())
     }
 
+    pub fn skipped_topics(&self) -> &[SkippedTopic] {
+        &self.skipped
+    }
+
     pub fn timestamp_ns_min(&self) -> Option<Timestamp> {
         self.topics
             .iter()
@@ -149,6 +190,13 @@ impl SequenceHandler {
             .find(|t| t.name() == topic)
             .cloned()
             .ok_or_else(|| {
+                if let Some(skipped) = self
+                    .skipped
+                    .iter()
+                    .find(|s| s.topic_name.as_deref() == Some(topic.as_str()))
+                {
+                    return skipped.error.duplicate();
+                }
                 let known = self.topics().collect::<Vec<_>>().join(", ");
                 Error::new(
                     ErrorKind::NotFound,
@@ -166,6 +214,15 @@ impl SequenceHandler {
         range: impl Into<TimestampRange>,
     ) -> Result<SequenceDataStreamer> {
         let windows = self.get_window_streamer(topics, range).await?;
+        Ok(SequenceDataStreamer::from_windows(windows))
+    }
+
+    pub async fn get_data_streamer_for(
+        &self,
+        topics: Vec<TopicHandler>,
+        range: impl Into<TimestampRange>,
+    ) -> Result<SequenceDataStreamer> {
+        let windows = self.get_window_streamer_for(topics, range).await?;
         Ok(SequenceDataStreamer::from_windows(windows))
     }
 
@@ -188,6 +245,36 @@ impl SequenceHandler {
         range: impl Into<TimestampRange>,
     ) -> Result<SequenceWindowStreamer> {
         self.window_streamer(topics, range.into()).await
+    }
+
+    pub async fn get_batch_streamers(
+        &self,
+        topics: &[&str],
+        range: impl Into<TimestampRange>,
+    ) -> Result<Vec<TopicBatchStreamer>> {
+        let topics = topics
+            .iter()
+            .map(|name| self.topic_handler(name))
+            .collect::<Result<Vec<_>>>()?;
+        self.get_batch_streamers_for(topics, range).await
+    }
+
+    pub async fn get_batch_streamers_for(
+        &self,
+        topics: Vec<TopicHandler>,
+        range: impl Into<TimestampRange>,
+    ) -> Result<Vec<TopicBatchStreamer>> {
+        self.connection.ensure_open()?;
+        let range = range.into();
+        range.check()?;
+        let topics = self.check(topics)?;
+        self.scope
+            .token()
+            .run(
+                open_streams(&self.connection, &topics, range),
+                "sequence handler",
+            )
+            .await
     }
 
     async fn window_streamer(
@@ -272,12 +359,14 @@ async fn open_streams(
     range: TimestampRange,
 ) -> Result<Vec<TopicBatchStreamer>> {
     let ranged = !range.is_all();
-    let plans = try_join_all(
-        topics
-            .iter()
-            .map(|t| t.read_plan(range).map_err(|e| from_topic(e, t))),
-    )
-    .await?;
+    let calls: Vec<_> = topics
+        .iter()
+        .map(|t| t.read_plan(range).map_err(|e| from_topic(e, t)))
+        .collect();
+    let plans: Vec<_> = stream::iter(calls)
+        .buffered(INFO_CALLS)
+        .try_collect()
+        .await?;
     let plans: Vec<_> = plans
         .into_iter()
         .map(|p| if ranged { p.skip_if_empty() } else { p })
@@ -320,10 +409,12 @@ mod tests {
     }
 
     fn offline_on(connection: Connection, names: &[&str]) -> SequenceHandler {
-        let scope = connection.scope().child();
+        let scope = connection.scope().child("sequence handler");
         let topics = names
             .iter()
-            .map(|n| TopicHandler::offline(&connection, scope.child(), "seq", n, "Value"))
+            .map(|n| {
+                TopicHandler::offline(&connection, scope.child("topic handler"), "seq", n, "Value")
+            })
             .collect();
         SequenceHandler {
             connection,
@@ -333,6 +424,7 @@ mod tests {
             metadata: Arc::default(),
             sessions: Vec::new(),
             topics,
+            skipped: Arc::default(),
         }
     }
 
@@ -351,6 +443,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unfinalized_topics_skipped() {
+        let (connection, mock) =
+            crate::mock::serve_info(|_| Ok(crate::mock::topic_info("seq/a", None, 7))).await;
+        let seq = offline_on(connection, &["/a", "/b"]);
+        for range in [
+            TimestampRange::from(..),
+            TimestampRange::new(Some(Timestamp::from_ns(1)), None),
+        ] {
+            let mut stream = seq.get_window_streamer(&[], range).await.unwrap();
+            assert_eq!(stream.topics().len(), 2);
+            assert_eq!(stream.msg_count(), 0);
+            assert_eq!(stream.timestamp_ns_min(), None);
+            assert!(stream.next_window().await.unwrap().is_none());
+        }
+        assert_eq!(mock.infos(), 4);
+    }
+
+    #[tokio::test]
+    async fn ranged_open_capped() {
+        let (connection, mock) =
+            crate::mock::serve_info(|_| Ok(crate::mock::topic_info("seq/a", Some(2), 0))).await;
+        mock.slow_info(std::time::Duration::from_millis(50));
+        let names: Vec<String> = (0..40).map(|i| format!("/t{i:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let seq = offline_on(connection, &names);
+        let range = TimestampRange::new(Some(Timestamp::from_ns(1)), None);
+        let streams = seq
+            .get_batch_streamers_for(Vec::new(), range)
+            .await
+            .unwrap();
+        assert_eq!(streams.len(), 40);
+        assert_eq!(mock.infos(), 80);
+        let peak = mock.peak.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            peak <= crate::read::topic::INFO_CALLS,
+            "{peak} calls at once"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_topic_close_stops_open() {
+        let (connection, mock) =
+            crate::mock::serve_info(|_| Ok(crate::mock::topic_info("seq/a", Some(2), 0))).await;
+        mock.slow_info(std::time::Duration::from_millis(100));
+        let names: Vec<String> = (0..40).map(|i| format!("/t{i:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let seq = offline_on(connection, &names);
+        let range = TimestampRange::new(Some(Timestamp::from_ns(1)), None);
+        let opening = seq.get_batch_streamers_for(Vec::new(), range);
+        let close = async {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            seq.topics[24].close();
+        };
+        let (opened, ()) = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            futures::future::join(opening, close),
+        )
+        .await
+        .unwrap();
+        let error = opened.err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Closed);
+        assert_eq!(error.to_string(), "topic handler closed");
+    }
+
+    #[tokio::test]
+    async fn batch_streamers_share_window() {
+        let (connection, _mock) =
+            crate::mock::serve_info(|_| Ok(crate::mock::topic_info("seq/a", Some(2), 7))).await;
+        let seq = offline_on(
+            connection.with_min_window(1 << 20),
+            &["/a", "/b", "/c", "/d"],
+        );
+        let _ = seq.get_batch_streamers_for(Vec::new(), ..).await;
+        assert_eq!(seq.connection.reader_windows(), [4 << 20]);
+        let twice = vec![seq.topics[0].clone(), seq.topics[0].clone()];
+        let error = seq.get_batch_streamers_for(twice, ..).await.err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+    }
+
+    #[tokio::test]
     async fn select_all_when_empty() {
         let seq = offline(&["/a", "/b", "/c"]);
         assert_eq!(names(&seq.select(&[]).unwrap()), ["/a", "/b", "/c"]);
@@ -360,6 +532,58 @@ mod tests {
     async fn select_keeps_order() {
         let seq = offline(&["/a", "/b", "/c"]);
         assert_eq!(names(&seq.select(&["c", "/a"]).unwrap()), ["/c", "/a"]);
+    }
+
+    #[tokio::test]
+    async fn unreadable_topic_skipped() {
+        use arrow_flight::{FlightEndpoint, FlightInfo};
+
+        let endpoint =
+            |locator: &str| crate::mock::topic_info(locator, Some(2), 7).endpoint[0].clone();
+        let mut binary = endpoint("seq/bin");
+        let mut meta =
+            proto::flight::TopicAppMetadata::decode(binary.app_metadata.clone()).unwrap();
+        meta.user_metadata = vec![0xff];
+        binary.app_metadata = meta.encode_to_vec().into();
+        let sequence = proto::flight::SequenceAppMetadata {
+            created_at_ns: 1,
+            locator: "seq".to_owned(),
+            ..Default::default()
+        };
+        let info = FlightInfo::new()
+            .with_app_metadata(sequence.encode_to_vec())
+            .with_endpoint(endpoint("seq/b"))
+            .with_endpoint(FlightEndpoint::new().with_app_metadata(vec![0xff, 0xff]))
+            .with_endpoint(binary)
+            .with_endpoint(endpoint("seq/a"));
+        let (connection, _mock) = crate::mock::serve_info(move |_| Ok(info.clone())).await;
+        let seq = SequenceHandler::open(&connection, "seq").await.unwrap();
+        assert_eq!(seq.topics().collect::<Vec<_>>(), ["/a", "/b"]);
+        let skipped: Vec<_> = seq
+            .skipped_topics()
+            .iter()
+            .map(|s| (s.topic_name.as_deref(), s.error.kind()))
+            .collect();
+        assert_eq!(
+            skipped,
+            [
+                (None, ErrorKind::Protocol),
+                (Some("/bin"), ErrorKind::Protocol)
+            ]
+        );
+        let utf8 = "topic 'seq/bin': user metadata is not UTF-8";
+        assert!(seq.skipped_topics()[1].error.to_string().starts_with(utf8));
+        for name in ["bin", "/bin"] {
+            let error = seq.topic_handler(name).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Protocol);
+            assert!(error.to_string().starts_with(utf8), "{error}");
+        }
+        let error = seq.select(&["/a", "/bin"]).err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::Protocol);
+        assert_eq!(
+            seq.topic_handler("/x").unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
     }
 
     #[tokio::test]
@@ -399,7 +623,7 @@ mod tests {
         let connection = Connection::offline(1 << 20);
         let other = TopicHandler::offline(
             &connection,
-            connection.scope().child(),
+            connection.scope().child("topic handler"),
             "other",
             "/a",
             "Value",
@@ -414,7 +638,7 @@ mod tests {
         let connection = Connection::offline(1 << 20);
         let other = TopicHandler::offline(
             &connection,
-            connection.scope().child(),
+            connection.scope().child("topic handler"),
             "seq",
             "/a",
             "Value",
@@ -422,6 +646,25 @@ mod tests {
         let error = seq.check(vec![other]).err().unwrap();
         assert_eq!(error.kind(), ErrorKind::InvalidArgument);
         assert!(error.to_string().contains("another client"));
+    }
+
+    #[tokio::test]
+    async fn data_streamer_for_handlers() {
+        let seq = offline(&["/a"]);
+        let other = offline(&["/b"]);
+        let error = seq
+            .get_data_streamer_for(other.topics.clone(), ..)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+        seq.connection.scope().close();
+        let error = seq
+            .get_data_streamer_for(seq.topics.clone(), ..)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::Closed);
     }
 
     #[tokio::test]
@@ -442,8 +685,13 @@ mod tests {
         });
         let seq = offline_on(Connection::offline_at(1 << 20, port), &[]);
         let connection = &seq.connection;
-        let external =
-            TopicHandler::offline(connection, connection.scope().child(), "seq", "/a", "Value");
+        let external = TopicHandler::offline(
+            connection,
+            connection.scope().child("topic handler"),
+            "seq",
+            "/a",
+            "Value",
+        );
         let opening = seq.get_window_streamer_for(vec![external], ..);
         let close = async {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;

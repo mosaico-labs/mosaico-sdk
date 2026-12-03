@@ -52,10 +52,11 @@ pub(crate) struct Token {
     closed: AtomicBool,
     cancel: CancellationToken,
     parent: Option<Arc<Token>>,
+    name: Option<&'static str>,
 }
 
 impl Token {
-    fn new(parent: Option<Arc<Token>>) -> Arc<Self> {
+    fn new(parent: Option<Arc<Token>>, name: Option<&'static str>) -> Arc<Self> {
         let cancel = match &parent {
             Some(parent) => parent.cancel.child_token(),
             None => CancellationToken::new(),
@@ -64,6 +65,7 @@ impl Token {
             closed: AtomicBool::new(false),
             cancel,
             parent,
+            name,
         })
     }
 
@@ -100,14 +102,17 @@ impl Token {
     }
 
     pub(crate) fn closed(&self, what: &str) -> Error {
-        let mut root = self;
-        while let Some(parent) = root.parent.as_deref() {
-            root = parent;
+        let mut subject = what;
+        let mut token = Some(self);
+        while let Some(current) = token {
+            if let Some(name) = current.name
+                && current.closed.load(Ordering::Acquire)
+            {
+                subject = name;
+            }
+            token = current.parent.as_deref();
         }
-        match root.closed.load(Ordering::Acquire) {
-            true => Error::closed("client"),
-            false => Error::closed(what),
-        }
+        Error::closed(subject)
     }
 }
 
@@ -116,33 +121,39 @@ pub(crate) struct Scope(Arc<ScopeState>);
 
 struct ScopeState {
     parent: Option<Scope>,
+    name: &'static str,
     current: Mutex<Arc<Token>>,
 }
 
 impl Scope {
     pub(crate) fn root() -> Self {
-        Self::new(None, Token::new(None))
+        Self::new(None, "client", Token::new(None, Some("client")))
     }
 
-    pub(crate) fn child(&self) -> Self {
-        Self::new(Some(self.clone()), self.token())
+    pub(crate) fn child(&self, name: &'static str) -> Self {
+        Self::new(Some(self.clone()), name, self.named_token(Some(name)))
     }
 
-    fn new(parent: Option<Scope>, current: Arc<Token>) -> Self {
+    fn new(parent: Option<Scope>, name: &'static str, current: Arc<Token>) -> Self {
         Self(Arc::new(ScopeState {
             parent,
+            name,
             current: Mutex::new(current),
         }))
     }
 
     pub(crate) fn token(&self) -> Arc<Token> {
+        self.named_token(None)
+    }
+
+    fn named_token(&self, name: Option<&'static str>) -> Arc<Token> {
         let mut current = self.current();
         if current.is_closed()
             && let Some(parent) = &self.0.parent
         {
-            *current = parent.token();
+            *current = parent.named_token(Some(self.0.name));
         }
-        Token::new(Some(current.clone()))
+        Token::new(Some(current.clone()), name)
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -172,7 +183,7 @@ mod tests {
     #[test]
     fn closed_scope_reopens() {
         let root = Scope::root();
-        let handler = root.child();
+        let handler = root.child("sequence handler");
         let first = handler.token();
         handler.close();
         assert!(first.is_closed());
@@ -182,26 +193,29 @@ mod tests {
     }
 
     #[test]
-    fn closed_names_client() {
+    fn closed_names_subject() {
         let root = Scope::root();
-        let handler = root.child();
-        let token = handler.token();
-        handler.close();
+        let sequence = root.child("sequence handler");
+        let topic = sequence.child("topic handler");
+        let stream = topic.token();
+        assert_eq!(stream.closed("stream").to_string(), "stream closed");
+        topic.close();
+        assert_eq!(stream.closed("stream").to_string(), "topic handler closed");
+        let stream = topic.token();
+        sequence.close();
         assert_eq!(
-            token.closed("sequence handler").to_string(),
+            stream.closed("stream").to_string(),
             "sequence handler closed"
         );
-        let token = handler.token();
+        let stream = topic.token();
+        topic.close();
         root.close();
-        assert_eq!(
-            token.closed("sequence handler").to_string(),
-            "client closed"
-        );
+        assert_eq!(stream.closed("stream").to_string(), "client closed");
     }
 
     #[tokio::test]
     async fn close_cancels_wait() {
-        let scope = Scope::root().child();
+        let scope = Scope::root().child("topic handler");
         let token = scope.token();
         scope.close();
         let waited = token.run_until_closed(std::future::pending::<()>()).await;

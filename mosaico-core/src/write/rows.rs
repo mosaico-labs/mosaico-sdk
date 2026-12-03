@@ -234,9 +234,12 @@ pub fn encode_rows(schema: SchemaRef, rows: &[(i64, Vec<RowValue>)]) -> Result<R
     }
 }
 
+const COMPACT_ROWS: usize = 256;
+
 pub(super) struct BatchRows {
     schema: SchemaRef,
     batches: Vec<RecordBatch>,
+    loose: usize,
     fill: Fill,
 }
 
@@ -245,6 +248,7 @@ impl BatchRows {
         Self {
             schema,
             batches: Vec::new(),
+            loose: 0,
             fill: Fill::default(),
         }
     }
@@ -256,6 +260,18 @@ impl BatchRows {
     pub(super) fn append(&mut self, batch: RecordBatch, size: usize) {
         self.fill.add(batch.num_rows(), size);
         self.batches.push(batch);
+        self.loose += 1;
+        if self.loose < COMPACT_ROWS {
+            return;
+        }
+        let start = self.batches.len() - self.loose;
+        if let Ok(joined) =
+            arrow_select::concat::concat_batches(&self.schema, &self.batches[start..])
+        {
+            self.batches.truncate(start);
+            self.batches.push(joined);
+        }
+        self.loose = 0;
     }
 }
 
@@ -273,6 +289,7 @@ impl Rows for BatchRows {
             return Ok(None);
         }
         let since = self.fill.reset();
+        self.loose = 0;
         let batches = std::mem::take(&mut self.batches);
         let batch = arrow_select::concat::concat_batches(&self.schema, &batches)
             .map_err(|e| Error::schema("cannot join the pushed records").with_source(e))?;
@@ -336,6 +353,31 @@ mod tests {
             ..FlushPolicy::default()
         };
         assert_eq!(rows.ready(&by_age, 1 << 30), Ready::Policy);
+    }
+
+    #[test]
+    fn many_rows_compacted() {
+        let first = row(0);
+        let mut rows = BatchRows::new(first.schema());
+        rows.append(first, 8);
+        for t in 1..1000 {
+            rows.append(row(t), 8);
+        }
+        assert!(
+            rows.batches.len() < 300,
+            "{} batches held",
+            rows.batches.len()
+        );
+        let chunk = rows.take(false).unwrap().unwrap();
+        let timestamps = chunk
+            .batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap();
+        assert!(timestamps.values().iter().copied().eq(0..1000));
+        rows.append(row(5), 8);
+        assert_eq!(rows.batches.len(), 1);
     }
 
     #[test]

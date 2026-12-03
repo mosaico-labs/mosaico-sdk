@@ -71,15 +71,11 @@ fn predicate(expression: &QueryExpression, target: Target) -> proto::query::Onto
     let mut condition = expression.condition.clone();
     if expression.aggregator.is_none()
         && let Ok(path) = parse_field(&expression.field)
+        && path.is_timestamp()
     {
-        if path.is_timestamp() {
-            rewrite::integral_timestamp(&mut condition);
-            if target == Target::Query {
-                rewrite::strict_integer(&mut condition);
-            }
-        }
+        rewrite::integral_timestamp(&mut condition);
         if target == Target::Query {
-            rewrite::ne_to_outside(&mut condition, path.selector);
+            rewrite::strict_integer(&mut condition);
         }
     }
     proto::query::OntologyPredicate {
@@ -178,7 +174,8 @@ impl Query {
     }
 
     #[doc(hidden)]
-    pub fn encode_cluster(&self, ontology_tag: &str) -> Result<Vec<u8>> {
+    #[cfg(test)]
+    pub(crate) fn encode_cluster(&self, ontology_tag: &str) -> Result<Vec<u8>> {
         self.check()?;
         let expressions = self
             .ontology
@@ -291,7 +288,7 @@ mod tests {
         let predicates = filter.ontology.unwrap().predicates;
         assert_eq!(
             predicates[0].condition,
-            condition(Operator::Outside, Value::FloatArray(vec![9.8, 9.8]))
+            condition(Operator::Neq, Value::Float(9.8))
         );
         assert_eq!(predicates[0].aggregator, None);
         assert_eq!(
@@ -358,7 +355,7 @@ mod tests {
         );
         assert_eq!(
             predicates[2].condition,
-            condition(Operator::Outside, Value::IntegerArray(vec![5, 5]))
+            condition(Operator::Neq, Value::Integer(5))
         );
         assert_eq!(
             predicates[3].condition,
@@ -371,7 +368,7 @@ mod tests {
     }
 
     #[test]
-    fn ne_selectors() {
+    fn neq_as_written() {
         let query = ontology(vec![
             QueryableField::new("Joint.positions[?]").neq(1.0),
             QueryableField::new("Joint.positions[2]").neq(1.0),
@@ -379,27 +376,21 @@ mod tests {
             QueryableField::new("Imu.x").neq(f64::NAN),
             QueryableField::new("Joint.flags[!]").neq(true),
         ]);
+        let values = [
+            Value::Float(1.0),
+            Value::Float(1.0),
+            Value::Boolean(true),
+            Value::Float(f64::NAN),
+            Value::Boolean(true),
+        ];
         let predicates = predicates(&query);
-        assert_eq!(
-            predicates[0].condition,
-            condition(Operator::Outside, Value::FloatArray(vec![1.0, 1.0]))
-        );
-        assert_eq!(
-            predicates[1].condition,
-            condition(Operator::Outside, Value::FloatArray(vec![1.0, 1.0]))
-        );
-        assert_eq!(
-            predicates[2].condition,
-            condition(Operator::Eq, Value::Boolean(false))
-        );
-        assert_eq!(
-            format!("{:?}", predicates[3].condition),
-            format!("{:?}", condition(Operator::Neq, Value::Float(f64::NAN)))
-        );
-        assert_eq!(
-            predicates[4].condition,
-            condition(Operator::Neq, Value::Boolean(true))
-        );
+        assert_eq!(predicates.len(), values.len());
+        for (predicate, value) in predicates.iter().zip(values) {
+            assert_eq!(
+                format!("{:?}", predicate.condition),
+                format!("{:?}", condition(Operator::Neq, value))
+            );
+        }
     }
 
     #[test]
@@ -408,7 +399,7 @@ mod tests {
             QueryableField::new("IMU.acceleration.z").neq(9.8),
             QueryableField::new("IMU.timestamp_ns").gt(1.7e18),
             QueryableField::new("IMU.acceleration.z").max().lt(40),
-            QueryExpression::new("IMU.acceleration.x", None, Condition::ex(true)),
+            QueryableField::new("IMU.acceleration.x").ex(true),
             QueryableField::new("GPS.status").eq(1),
         ]);
         let bytes = query.encode_cluster("IMU").unwrap();

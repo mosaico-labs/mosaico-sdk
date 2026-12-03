@@ -77,13 +77,14 @@ const TOPICS: [Spec; 4] = [
     },
 ];
 
-async fn client() -> Option<MosaicoClient> {
-    let port = std::env::var("MOSAICO_PORT").ok()?.parse().ok()?;
-    Some(
-        MosaicoClient::connect(ConnectOptions::new("localhost", port))
-            .await
-            .expect("mosaicod reachable on MOSAICO_PORT"),
-    )
+async fn client() -> MosaicoClient {
+    let port = std::env::var("MOSAICO_PORT")
+        .expect("MOSAICO_PORT is not set: e2e tests need mosaicod")
+        .parse()
+        .expect("MOSAICO_PORT is not a port number");
+    MosaicoClient::connect(ConnectOptions::new("localhost", port))
+        .await
+        .expect("mosaicod reachable on MOSAICO_PORT")
 }
 
 fn unique(prefix: &str) -> String {
@@ -172,12 +173,12 @@ async fn collect(stream: &mut SequenceDataStreamer) -> Result<Vec<(String, i64, 
     Ok(rows)
 }
 
-async fn sequence() -> Option<(MosaicoClient, SequenceHandler, String)> {
-    let client = client().await?;
+async fn sequence() -> (MosaicoClient, SequenceHandler, String) {
+    let client = client().await;
     let name = unique("rust_e2e_merge");
     write(&client, &name).await;
     let seq = client.sequence_handler(&name).await.unwrap();
-    Some((client, seq, name))
+    (client, seq, name)
 }
 
 async fn cleanup(client: &MosaicoClient, name: &str) {
@@ -185,10 +186,9 @@ async fn cleanup(client: &MosaicoClient, name: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
 async fn merge_all_topics() {
-    let Some((client, seq, name)) = sequence().await else {
-        return;
-    };
+    let (client, seq, name) = sequence().await;
     let names: Vec<&str> = seq.topics().collect();
     assert_eq!(names, ["/empty", "/fast", "/other", "/slow"]);
     let mut stream = seq.get_data_streamer(&[], ..).await.unwrap();
@@ -209,10 +209,9 @@ async fn merge_all_topics() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
 async fn ties_follow_topics() {
-    let Some((client, seq, name)) = sequence().await else {
-        return;
-    };
+    let (client, seq, name) = sequence().await;
     let order = ["/slow", "/fast"];
     let mut stream = seq.get_data_streamer(&["slow", "/fast"], ..).await.unwrap();
     let rows = collect(&mut stream).await.unwrap();
@@ -224,10 +223,24 @@ async fn ties_follow_topics() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
+async fn merge_by_handlers() {
+    let (client, seq, name) = sequence().await;
+    let order = ["/slow", "/fast"];
+    let handlers = order
+        .iter()
+        .map(|topic| seq.topic_handler(topic).unwrap())
+        .collect();
+    let mut stream = seq.get_data_streamer_for(handlers, ..).await.unwrap();
+    let rows = collect(&mut stream).await.unwrap();
+    assert_eq!(rows, expected(&order, None, None));
+    cleanup(&client, &name).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
 async fn ranged_merge() {
-    let Some((client, seq, name)) = sequence().await else {
-        return;
-    };
+    let (client, seq, name) = sequence().await;
     let (start, end) = (T0 + 95, T0 + 405);
     let mut stream = seq.get_data_streamer(&[], start..end).await.unwrap();
     let topics = ["/empty", "/fast", "/other", "/slow"];
@@ -247,10 +260,9 @@ async fn ranged_merge() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
 async fn range_without_data() {
-    let Some((client, seq, name)) = sequence().await else {
-        return;
-    };
+    let (client, seq, name) = sequence().await;
     let mut stream = seq
         .get_data_streamer(&["/fast", "/empty"], T0 + 10_000..)
         .await
@@ -263,10 +275,9 @@ async fn range_without_data() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
 async fn bad_arguments() {
-    let Some((client, seq, name)) = sequence().await else {
-        return;
-    };
+    let (client, seq, name) = sequence().await;
     let unknown = seq.get_data_streamer(&["/nope"], ..).await.err().unwrap();
     assert_eq!(unknown.kind(), ErrorKind::NotFound);
     let twice = seq
@@ -284,7 +295,7 @@ async fn bad_arguments() {
         .err()
         .unwrap();
     assert_eq!(inverted.kind(), ErrorKind::InvalidArgument);
-    let other = crate::client().await.unwrap();
+    let other = crate::client().await;
     let foreign = other.topic_handler(&name, "/fast").await.unwrap();
     let mixed = seq
         .get_window_streamer_for(vec![foreign], ..)
@@ -296,10 +307,9 @@ async fn bad_arguments() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
 async fn close_stops_merge() {
-    let Some((client, seq, name)) = sequence().await else {
-        return;
-    };
+    let (client, seq, name) = sequence().await;
     let mut stream = seq.get_data_streamer(&[], ..).await.unwrap();
     stream.next().await.unwrap().unwrap();
     seq.close();

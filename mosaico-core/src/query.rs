@@ -5,8 +5,8 @@ mod response;
 mod rewrite;
 
 pub use filter::{
-    Aggregator, Condition, Operator, Query, QueryExpression, QueryOntologyCatalog, QueryPart,
-    QuerySequence, QueryTopic, QueryableField, Value,
+    AggregatedField, Aggregator, Condition, Operator, Query, QueryExpression, QueryOntologyCatalog,
+    QueryPart, QuerySequence, QueryTopic, QueryableField, Scalar, Value,
 };
 pub use response::{
     ClusterOptions, IntersectOptions, QueryResponse, QueryResponseItem, QueryResponseItemTopic,

@@ -71,6 +71,15 @@ pub struct Message<'a, T: Ontology + 'a> {
     pub data: T::View<'a>,
 }
 
+impl<'a, T: Ontology + 'a> std::fmt::Debug for Message<'a, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Message")
+            .field("timestamp_ns", &self.timestamp_ns)
+            .field("ontology_tag", &T::TAG)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a, T: Ontology + 'a> Message<'a, T> {
     pub fn to_model(&self) -> Result<T> {
         T::from_view(&self.data)

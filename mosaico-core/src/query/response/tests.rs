@@ -1,209 +1,30 @@
-use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use arrow_flight::flight_service_server::{FlightService, FlightServiceServer};
-use arrow_flight::{
-    Action, ActionType, Criteria, Empty, FlightData, FlightDescriptor, FlightInfo,
-    HandshakeRequest, HandshakeResponse, PollInfo, PutResult, SchemaResult, Ticket,
-};
-use futures::Stream;
-use tonic::{Request, Response, Status, Streaming};
+use tonic::Status;
 
 use super::*;
+use crate::mock::{Mock, Reply, info_body, spawn_mock, spawn_mock_info, topic_info};
 use crate::query::{Operator, QueryOntologyCatalog, QuerySequence, QueryableField};
 
-type BoxStream<T> = Pin<Box<dyn Stream<Item = std::result::Result<T, Status>> + Send + 'static>>;
-
-#[derive(Clone)]
-enum Reply {
-    Bodies(Vec<Vec<u8>>),
-    Fail(Vec<Vec<u8>>, Status),
-    Refuse(Status),
-    Hang,
-    Slow(Duration, Vec<Vec<u8>>),
-}
-
-type Responder = Box<dyn Fn(&str, &[u8]) -> Reply + Send + Sync>;
-
-struct Mock {
-    calls: Mutex<Vec<(String, Vec<u8>)>>,
-    active: AtomicUsize,
-    peak: AtomicUsize,
-    respond: Responder,
-}
-
-impl Mock {
-    fn calls(&self) -> Vec<(String, Vec<u8>)> {
-        self.calls.lock().unwrap().clone()
-    }
-
-    fn actions(&self) -> Vec<String> {
-        self.calls().into_iter().map(|(action, _)| action).collect()
-    }
-}
-
-#[derive(Clone)]
-struct Service(Arc<Mock>);
-
-fn results(
-    bodies: Vec<Vec<u8>>,
-) -> impl Iterator<Item = std::result::Result<arrow_flight::Result, Status>> {
-    bodies
-        .into_iter()
-        .map(|body| Ok(arrow_flight::Result::new(body)))
-}
-
-#[tonic::async_trait]
-impl FlightService for Service {
-    type HandshakeStream = BoxStream<HandshakeResponse>;
-    type ListFlightsStream = BoxStream<FlightInfo>;
-    type DoGetStream = BoxStream<FlightData>;
-    type DoPutStream = BoxStream<PutResult>;
-    type DoExchangeStream = BoxStream<FlightData>;
-    type DoActionStream = BoxStream<arrow_flight::Result>;
-    type ListActionsStream = BoxStream<ActionType>;
-
-    async fn handshake(
-        &self,
-        _: Request<Streaming<HandshakeRequest>>,
-    ) -> std::result::Result<Response<Self::HandshakeStream>, Status> {
-        Err(Status::unimplemented("handshake"))
-    }
-
-    async fn list_flights(
-        &self,
-        _: Request<Criteria>,
-    ) -> std::result::Result<Response<Self::ListFlightsStream>, Status> {
-        Err(Status::unimplemented("list_flights"))
-    }
-
-    async fn get_flight_info(
-        &self,
-        _: Request<FlightDescriptor>,
-    ) -> std::result::Result<Response<FlightInfo>, Status> {
-        Err(Status::unimplemented("get_flight_info"))
-    }
-
-    async fn poll_flight_info(
-        &self,
-        _: Request<FlightDescriptor>,
-    ) -> std::result::Result<Response<PollInfo>, Status> {
-        Err(Status::unimplemented("poll_flight_info"))
-    }
-
-    async fn get_schema(
-        &self,
-        _: Request<FlightDescriptor>,
-    ) -> std::result::Result<Response<SchemaResult>, Status> {
-        Err(Status::unimplemented("get_schema"))
-    }
-
-    async fn do_get(
-        &self,
-        _: Request<Ticket>,
-    ) -> std::result::Result<Response<Self::DoGetStream>, Status> {
-        Err(Status::unimplemented("do_get"))
-    }
-
-    async fn do_put(
-        &self,
-        _: Request<Streaming<FlightData>>,
-    ) -> std::result::Result<Response<Self::DoPutStream>, Status> {
-        Err(Status::unimplemented("do_put"))
-    }
-
-    async fn do_exchange(
-        &self,
-        _: Request<Streaming<FlightData>>,
-    ) -> std::result::Result<Response<Self::DoExchangeStream>, Status> {
-        Err(Status::unimplemented("do_exchange"))
-    }
-
-    async fn do_action(
-        &self,
-        request: Request<Action>,
-    ) -> std::result::Result<Response<Self::DoActionStream>, Status> {
-        let action = request.into_inner();
-        let mock = self.0.clone();
-        mock.calls
-            .lock()
-            .unwrap()
-            .push((action.r#type.clone(), action.body.to_vec()));
-        let stream: BoxStream<arrow_flight::Result> =
-            match (mock.respond)(&action.r#type, &action.body) {
-                Reply::Bodies(bodies) => Box::pin(futures::stream::iter(results(bodies))),
-                Reply::Fail(bodies, status) => Box::pin(futures::stream::iter(
-                    results(bodies).chain(std::iter::once(Err(status))),
-                )),
-                Reply::Refuse(status) => return Err(status),
-                Reply::Hang => Box::pin(futures::stream::pending()),
-                Reply::Slow(delay, bodies) => {
-                    let now = mock.active.fetch_add(1, Ordering::SeqCst) + 1;
-                    mock.peak.fetch_max(now, Ordering::SeqCst);
-                    Box::pin(
-                        futures::stream::once(async move {
-                            tokio::time::sleep(delay).await;
-                            mock.active.fetch_sub(1, Ordering::SeqCst);
-                        })
-                        .flat_map(move |()| futures::stream::iter(results(bodies.clone()))),
-                    )
-                }
-            };
-        Ok(Response::new(stream))
-    }
-
-    async fn list_actions(
-        &self,
-        _: Request<Empty>,
-    ) -> std::result::Result<Response<Self::ListActionsStream>, Status> {
-        Err(Status::unimplemented("list_actions"))
-    }
+async fn serve_writing(
+    respond: impl Fn(&str, &[u8]) -> Reply + Send + Sync + 'static,
+    writing: &'static [&'static str],
+) -> (Connection, Arc<Mock>) {
+    let (port, mock) = spawn_mock_info(respond, move |cmd| {
+        let cmd = proto::flight::GetFlightInfoCmd::decode(cmd).unwrap();
+        assert!(cmd.timestamp_range.is_none());
+        let completed = (!writing.contains(&cmd.locator.as_str())).then_some(5);
+        Ok(topic_info(&cmd.locator, completed, 7))
+    })
+    .await;
+    (Connection::offline_at(1 << 20, port), mock)
 }
 
 async fn serve(
     respond: impl Fn(&str, &[u8]) -> Reply + Send + Sync + 'static,
 ) -> (Connection, Arc<Mock>) {
-    let (port, mock) = spawn_mock(respond).await;
-    (Connection::offline_at(1 << 20, port), mock)
-}
-
-async fn spawn_mock(
-    respond: impl Fn(&str, &[u8]) -> Reply + Send + Sync + 'static,
-) -> (u16, Arc<Mock>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let mock = Arc::new(Mock {
-        calls: Mutex::default(),
-        active: AtomicUsize::new(0),
-        peak: AtomicUsize::new(0),
-        respond: Box::new(respond),
-    });
-    let incoming = futures::stream::unfold(listener, |listener| async move {
-        let accepted = listener.accept().await.map(|(socket, _)| socket);
-        Some((accepted, listener))
-    });
-    let service = FlightServiceServer::new(Service(mock.clone()));
-    tokio::spawn(
-        tonic::transport::Server::builder()
-            .add_service(service)
-            .serve_with_incoming(incoming),
-    );
-    (port, mock)
-}
-
-fn info_body() -> Vec<u8> {
-    proto::responses::ServerInfo {
-        version: "0.10.0".to_owned(),
-        config: Some(proto::responses::ServerConfig {
-            grpc_max_decode_message_size: 1 << 20,
-            grpc_max_encode_message_size: 1 << 20,
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
-    .encode_to_vec()
+    serve_writing(respond, &[]).await
 }
 
 #[tokio::test]
@@ -504,6 +325,7 @@ async fn cluster_payload() {
     imu.clusterize(0, ..).await.unwrap();
     let (_, body) = mock.calls().pop().unwrap();
     assert!(params(&body).timestamp_range.is_none());
+    assert_eq!(mock.infos(), 1);
     let camera = topic(&response, "run_b", "/cam/left");
     camera.clusterize(0, ..).await.unwrap();
     let (_, body) = mock.calls().pop().unwrap();
@@ -513,7 +335,7 @@ async fn cluster_payload() {
         .condition
         .clone()
         .unwrap();
-    assert_eq!(Operator::from_proto(condition.op), Operator::Neq);
+    assert_eq!(Operator::from_proto(condition.op), Some(Operator::Neq));
     assert_eq!(connection.lane_streams(), [0]);
 }
 
@@ -673,6 +495,47 @@ async fn clusterize_all_errors() {
         "{error}"
     );
     assert_eq!(mock.calls().len(), before);
+}
+
+#[tokio::test]
+async fn cluster_unfinalized() {
+    let (connection, mock) = serve_writing(
+        |action, _| match action {
+            "query" => Reply::Bodies(vec![standard()]),
+            _ => Reply::Bodies(vec![cluster_body(0, Some(1), Some(2))]),
+        },
+        &["run_b/imu"],
+    )
+    .await;
+    let response = QueryResponse::run(&connection, &data_query())
+        .await
+        .unwrap();
+    let item = &response.items()[1];
+    let errors = [
+        topic(&response, "run_b", "/imu")
+            .clusterize(0, ..)
+            .await
+            .unwrap_err(),
+        item.clusterize_all(&ClusterOptions::new())
+            .await
+            .unwrap_err(),
+        item.intersect(&[], &IntersectOptions::new())
+            .await
+            .unwrap_err(),
+    ];
+    for error in errors {
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+        assert_eq!(
+            error.to_string(),
+            "topic 'run_b/imu' is still being written: it can be clusterized once finalized"
+        );
+    }
+    assert_eq!(mock.actions(), ["query"]);
+    topic(&response, "run_b", "/cam/left")
+        .clusterize(0, ..)
+        .await
+        .unwrap();
+    assert_eq!(mock.actions(), ["query", "topic_filter_clusterize"]);
 }
 
 #[tokio::test]
@@ -921,7 +784,7 @@ async fn futures_send() {
     send(&topic.clusterize(0, ..));
     send(&topic.intersect(&[], &IntersectOptions::new()));
     send(&clusterize_topics(&[topic], &ClusterOptions::new()));
-    send(&intersect_topics(vec![topic], &IntersectOptions::new()));
+    send(&intersect_topics(&[topic], &IntersectOptions::new()));
 }
 
 #[tokio::test]

@@ -3,11 +3,12 @@ use std::sync::{Arc, OnceLock};
 
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::SchemaRef;
+use futures::Stream;
 
 use crate::error::{Error, ErrorKind, Result};
 use crate::ontology::Ontology;
 use crate::read::merge_reader::{MergeReader, MergeWindow};
-use crate::read::streamer::{CloseHandle, ReadInfo, TopicBatchStreamer};
+use crate::read::streamer::{CloseHandle, ReadInfo, TopicBatchStreamer, until_error};
 use crate::read::topic::TopicHandler;
 use crate::scope::Token;
 use crate::time::Timestamp;
@@ -30,6 +31,16 @@ pub struct SequenceWindowStreamer {
     topics: Vec<TopicHandler>,
     reader: MergeReader,
     info: ReadInfo,
+}
+
+impl std::fmt::Debug for SequenceWindowStreamer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let topics: Vec<String> = self.topics.iter().map(TopicHandler::locator).collect();
+        f.debug_struct("SequenceWindowStreamer")
+            .field("topics", &topics)
+            .field("msg_count", &self.msg_count())
+            .finish_non_exhaustive()
+    }
 }
 
 impl SequenceWindowStreamer {
@@ -81,6 +92,10 @@ impl SequenceWindowStreamer {
         self.reader.next_window().await
     }
 
+    pub fn into_stream(self) -> impl Stream<Item = Result<MergeWindow>> + Send + 'static {
+        until_error(self, |streamer| Box::pin(streamer.next_window()))
+    }
+
     pub fn close(&mut self) {
         self.reader.close();
     }
@@ -95,6 +110,14 @@ pub struct SequenceDataStreamer {
     current: Vec<Option<Current>>,
     order: Vec<u16>,
     position: usize,
+}
+
+impl std::fmt::Debug for SequenceDataStreamer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SequenceDataStreamer")
+            .field("windows", &self.windows)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SequenceDataStreamer {
@@ -157,9 +180,7 @@ impl SequenceDataStreamer {
             self.close();
             return Err(no_batch());
         }
-        let Some(current) = self.current[topic].as_mut() else {
-            return Err(no_batch());
-        };
+        let current = self.current[topic].as_mut().expect("checked above");
         let row = current.row;
         current.row += 1;
         let current = &*current;
@@ -236,6 +257,16 @@ pub struct RowRef<'a> {
     row: usize,
 }
 
+impl std::fmt::Debug for RowRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RowRef")
+            .field("timestamp_ns", &self.timestamp_ns)
+            .field("topic", &self.topic.locator())
+            .field("row", &self.row)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<'a> RowRef<'a> {
     pub fn topic(&self) -> &'a TopicHandler {
         self.topic
@@ -276,7 +307,7 @@ impl<'a> RowRef<'a> {
                 ErrorKind::InvalidArgument,
                 format!(
                     "topic '{}' was already read as another type with tag '{}'",
-                    self.topic.name(),
+                    self.topic.locator(),
                     T::TAG
                 ),
             )
@@ -296,6 +327,7 @@ mod tests {
     use arrow_array::cast::AsArray;
     use arrow_array::types::Int64Type;
     use arrow_schema::{DataType, Field, Schema, SchemaRef};
+    use futures::TryStreamExt;
 
     use super::*;
     use crate::comm::connection::Connection;
@@ -405,7 +437,13 @@ mod tests {
         let mut handlers = Vec::new();
         let mut streams = Vec::new();
         for t in topics {
-            let handler = TopicHandler::offline(&connection, scope.child(), "seq", t.name, t.tag);
+            let handler = TopicHandler::offline(
+                &connection,
+                scope.child("topic handler"),
+                "seq",
+                t.name,
+                t.tag,
+            );
             let batches = t.batches.iter().map(|b| batch(b)).collect();
             streams
                 .push(streamer_with(schema(), batches, Tail::End, t.info, handler.token()).await);
@@ -467,6 +505,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn windows_as_stream() {
+        let topics = vec![
+            topic("/a", "Value", vec![&[1, 3]]),
+            topic("/b", "Value", vec![&[2]]),
+        ];
+        let (streamer, _scope) = open(topics, 8).await;
+        let windows: Vec<MergeWindow> = streamer.windows.into_stream().try_collect().await.unwrap();
+        let rows: usize = windows
+            .iter()
+            .flat_map(|w| &w.batches)
+            .map(|b| b.batch.num_rows())
+            .sum();
+        assert_eq!(rows, 3);
+    }
+
+    #[tokio::test]
     async fn same_tag_other_type() {
         let (mut streamer, _scope) = open(vec![topic("/a", "Value", vec![&[1]])], 8).await;
         let row = streamer.next().await.unwrap().unwrap();
@@ -475,13 +529,23 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::InvalidArgument);
         let error = row.view::<Same>().unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+        assert_eq!(
+            error.to_string(),
+            "topic 'seq/a' was already read as another type with tag 'Value'"
+        );
     }
 
     #[tokio::test]
     async fn view_schema_error() {
         let connection = Connection::offline(1 << 20);
         let scope = Scope::root();
-        let handler = TopicHandler::offline(&connection, scope.child(), "seq", "/a", "Value");
+        let handler = TopicHandler::offline(
+            &connection,
+            scope.child("topic handler"),
+            "seq",
+            "/a",
+            "Value",
+        );
         let only_time: SchemaRef = Arc::new(Schema::new(vec![Field::new(
             "timestamp_ns",
             DataType::Int64,
@@ -530,7 +594,13 @@ mod tests {
     async fn handles_wake_next() {
         let connection = Connection::offline(1 << 20);
         let scope = Scope::root();
-        let handler = TopicHandler::offline(&connection, scope.child(), "seq", "/a", "Value");
+        let handler = TopicHandler::offline(
+            &connection,
+            scope.child("topic handler"),
+            "seq",
+            "/a",
+            "Value",
+        );
         let slow = delayed(
             schema(),
             vec![batch(&[1])],
@@ -649,8 +719,20 @@ mod tests {
     async fn next_retry_after_cancel() {
         let connection = Connection::offline(1 << 20);
         let scope = Scope::root();
-        let a = TopicHandler::offline(&connection, scope.child(), "seq", "/a", "Value");
-        let b = TopicHandler::offline(&connection, scope.child(), "seq", "/b", "Value");
+        let a = TopicHandler::offline(
+            &connection,
+            scope.child("topic handler"),
+            "seq",
+            "/a",
+            "Value",
+        );
+        let b = TopicHandler::offline(
+            &connection,
+            scope.child("topic handler"),
+            "seq",
+            "/b",
+            "Value",
+        );
         let fast = streamer_with(
             schema(),
             vec![batch(&[1, 2])],

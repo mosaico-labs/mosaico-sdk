@@ -143,7 +143,8 @@ impl MergeReader {
     }
 
     pub(crate) fn close_handles(&self) -> Vec<CloseHandle> {
-        let own = CloseHandle::new(self.token.clone());
+        let streams = self.heads.iter().map(|h| h.stream.token().clone());
+        let own = CloseHandle::linked(self.token.clone(), streams.collect());
         std::iter::once(own)
             .chain(self.heads.iter().map(|h| h.stream.close_handle()))
             .collect()
@@ -197,9 +198,6 @@ impl MergeReader {
                 head.timestamps = None;
                 return Ok(());
             };
-            if batch.num_rows() == 0 {
-                continue;
-            }
             let t = timestamps(&batch)?;
             self.queue.push(Reverse((t.value(0), topic as u16)));
             head.timestamps = Some(t.clone());
@@ -447,6 +445,21 @@ mod tests {
         let mut reader = MergeReader::new(streams, WINDOW_ROWS).unwrap();
         let failed = reader.next_window().await.unwrap_err();
         assert_eq!(failed.kind(), ErrorKind::Schema);
+    }
+
+    #[tokio::test]
+    async fn own_handle_closes_streams() {
+        let streams = vec![
+            topic(&[&[1]], Tail::Hang).await,
+            topic(&[&[2]], Tail::Hang).await,
+        ];
+        let topics: Vec<_> = streams.iter().map(|s| s.close_handle()).collect();
+        let reader = MergeReader::new(streams, WINDOW_ROWS).unwrap();
+        let handles = reader.close_handles();
+        assert_eq!(handles.len(), 3);
+        handles[0].close();
+        assert!(topics.iter().all(|t| t.is_closed()));
+        assert!(handles.iter().all(|h| h.is_closed()));
     }
 
     #[tokio::test]

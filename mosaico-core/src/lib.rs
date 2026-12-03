@@ -4,6 +4,8 @@ mod error;
 mod listing;
 mod locator;
 mod metadata;
+#[cfg(test)]
+mod mock;
 mod ontology;
 mod query;
 mod read;
@@ -11,7 +13,7 @@ mod scope;
 mod time;
 mod write;
 
-pub use client::{MosaicoClient, Notification};
+pub use client::{MosaicoClient, Notification, NotificationType};
 pub use comm::connection::{Compression, ConnectOptions, SemVerItem, ServerConfig, ServerInfo};
 pub use error::{Error, ErrorKind, Result};
 pub use listing::{PageStart, SequenceCursor, SequenceNames, SequenceOrder, SequencePage};
@@ -19,14 +21,14 @@ pub use locator::{check_sequence_name, topic_name};
 pub use metadata::UserMetadata;
 pub use ontology::{Encode, Format, Message, Ontology, RecordBuilder};
 pub use query::{
-    Aggregator, ClusterOptions, Condition, IntersectOptions, Operator, Query, QueryExpression,
-    QueryOntologyCatalog, QueryPart, QueryResponse, QueryResponseItem, QueryResponseItemTopic,
-    QuerySequence, QueryTopic, QueryableField, TopicCluster, Value, clusterize_topics,
-    intersect_topics,
+    AggregatedField, Aggregator, ClusterOptions, Condition, IntersectOptions, Operator, Query,
+    QueryExpression, QueryOntologyCatalog, QueryPart, QueryResponse, QueryResponseItem,
+    QueryResponseItemTopic, QuerySequence, QueryTopic, QueryableField, Scalar, TopicCluster, Value,
+    clusterize_topics, intersect_topics,
 };
 pub use read::data_streamer::TopicDataStreamer;
 pub use read::merge_reader::{MergeWindow, WindowBatch};
-pub use read::sequence::{SequenceHandler, SessionInfo};
+pub use read::sequence::{SequenceHandler, SessionInfo, SkippedTopic};
 pub use read::sequence_streamer::{RowRef, SequenceDataStreamer, SequenceWindowStreamer};
 pub use read::streamer::{CloseHandle, TopicBatchStreamer};
 pub use read::topic::TopicHandler;

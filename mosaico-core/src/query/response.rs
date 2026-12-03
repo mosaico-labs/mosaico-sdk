@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::{StreamExt, TryStreamExt, stream};
 use prost::Message as _;
@@ -9,6 +10,7 @@ use crate::comm::action::ActionKind;
 use crate::comm::connection::Connection;
 use crate::comm::proto;
 use crate::error::{Error, ErrorKind, Result};
+use crate::read::topic::{INFO_CALLS, finalized};
 use crate::time::{Timestamp, TimestampRange};
 
 use super::check::parse_field;
@@ -281,12 +283,12 @@ impl QueryResponseItem {
         others: &[&QueryResponseItem],
         options: &IntersectOptions,
     ) -> Result<Vec<TopicCluster>> {
-        let topics = self
+        let topics: Vec<&QueryResponseItemTopic> = self
             .topics
             .iter()
             .chain(others.iter().flat_map(|item| item.topics.iter()))
             .collect();
-        intersect_topics(topics, options).await
+        intersect_topics(&topics, options).await
     }
 }
 
@@ -307,6 +309,7 @@ pub struct QueryResponseItemTopic {
     ontology_tag: String,
     expressions: Arc<[QueryExpression]>,
     connection: Connection,
+    finalized: Arc<AtomicBool>,
 }
 
 impl QueryResponseItemTopic {
@@ -338,6 +341,7 @@ impl QueryResponseItemTopic {
             ontology_tag: topic.ontology_tag,
             expressions: expressions.clone(),
             connection: connection.clone(),
+            finalized: Arc::default(),
         })
     }
 
@@ -366,6 +370,7 @@ impl QueryResponseItemTopic {
         let range = range.into();
         range.check()?;
         let params = self.params(clustering_dt_ns, range.to_proto())?;
+        ensure_finalized(&[self]).await?;
         self.run(params).await
     }
 
@@ -374,10 +379,10 @@ impl QueryResponseItemTopic {
         others: &[&QueryResponseItemTopic],
         options: &IntersectOptions,
     ) -> Result<Vec<TopicCluster>> {
-        let topics = std::iter::once(self)
+        let topics: Vec<&QueryResponseItemTopic> = std::iter::once(self)
             .chain(others.iter().copied())
             .collect();
-        intersect_topics(topics, options).await
+        intersect_topics(&topics, options).await
     }
 
     fn params(
@@ -449,6 +454,39 @@ async fn clusters(
         .await
 }
 
+async fn ensure_finalized(topics: &[&QueryResponseItemTopic]) -> Result<()> {
+    let mut seen = BTreeSet::new();
+    let checks: Vec<_> = topics
+        .iter()
+        .filter(|topic| seen.insert(topic.locator.as_str()))
+        .map(|topic| check_finalized(topic))
+        .collect();
+    stream::iter(checks)
+        .buffered(INFO_CALLS)
+        .try_collect()
+        .await
+}
+
+async fn check_finalized(topic: &QueryResponseItemTopic) -> Result<()> {
+    if topic.finalized.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let locator = &topic.locator;
+    let done = finalized(&topic.connection, locator)
+        .await
+        .map_err(|error| match error.kind() {
+            ErrorKind::NotFound => error,
+            _ => error.in_topic(locator),
+        })?;
+    if done {
+        topic.finalized.store(true, Ordering::Relaxed);
+        return Ok(());
+    }
+    Err(Error::invalid_argument(format!(
+        "topic '{locator}' is still being written: it can be clusterized once finalized"
+    )))
+}
+
 #[doc(hidden)]
 pub async fn clusterize_topics(
     topics: &[&QueryResponseItemTopic],
@@ -468,6 +506,7 @@ pub async fn clusterize_topics(
             })
         })
         .collect::<Result<Vec<_>>>()?;
+    ensure_finalized(topics).await?;
     let mut results: Vec<_> = stream::iter(calls)
         .buffer_unordered(CLUSTER_CALLS)
         .try_collect()
@@ -481,7 +520,7 @@ pub async fn clusterize_topics(
 
 #[doc(hidden)]
 pub async fn intersect_topics(
-    topics: Vec<&QueryResponseItemTopic>,
+    topics: &[&QueryResponseItemTopic],
     options: &IntersectOptions,
 ) -> Result<Vec<TopicCluster>> {
     let Some(first) = topics.first().copied() else {
@@ -490,7 +529,7 @@ pub async fn intersect_topics(
         ));
     };
     first.connection.ensure_open()?;
-    for topic in &topics {
+    for topic in topics {
         if !topic.connection.same_client(&first.connection) {
             return Err(Error::invalid_argument(format!(
                 "intersect takes the topics of one client: '{}' comes from another client than '{}'",
@@ -505,7 +544,7 @@ pub async fn intersect_topics(
         }
     }
     let mut params: Vec<(Vec<u8>, proto::requests::TopicClusterizeParams)> = Vec::new();
-    for topic in &topics {
+    for topic in topics {
         let topic_params = topic.params(options.dt_for(&topic.ontology_tag), None)?;
         let body = topic_params.encode_to_vec();
         if params.iter().all(|(sent, _)| *sent != body) {
@@ -515,6 +554,7 @@ pub async fn intersect_topics(
     params.sort_by(|(a_body, a), (b_body, b)| {
         a.locator.cmp(&b.locator).then_with(|| a_body.cmp(b_body))
     });
+    ensure_finalized(topics).await?;
     if let [(_, single)] = params.as_slice() {
         return first.run(single.clone()).await;
     }

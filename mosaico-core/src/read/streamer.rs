@@ -3,6 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
 use arrow_schema::{Schema, SchemaRef};
+use futures::Stream;
+use futures::future::BoxFuture;
 
 use crate::error::Result;
 use crate::read::batch_reader::BatchReader;
@@ -10,19 +12,38 @@ use crate::scope::{self, Token};
 use crate::time::Timestamp;
 
 #[derive(Clone)]
-pub struct CloseHandle(Arc<Token>);
+pub struct CloseHandle {
+    token: Arc<Token>,
+    linked: Arc<[Arc<Token>]>,
+}
+
+impl std::fmt::Debug for CloseHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloseHandle")
+            .field("closed", &self.is_closed())
+            .finish()
+    }
+}
 
 impl CloseHandle {
     pub(crate) fn new(token: Arc<Token>) -> Self {
-        Self(token)
+        Self::linked(token, Vec::new())
+    }
+
+    pub(crate) fn linked(token: Arc<Token>, linked: Vec<Arc<Token>>) -> Self {
+        Self {
+            token,
+            linked: linked.into(),
+        }
     }
 
     pub fn is_closed(&self) -> bool {
-        self.0.is_closed()
+        self.token.is_closed()
     }
 
     pub fn close(&self) {
-        self.0.close();
+        self.token.close();
+        self.linked.iter().for_each(|token| token.close());
     }
 
     #[doc(hidden)]
@@ -39,6 +60,25 @@ impl CloseHandle {
     }
 }
 
+pub(crate) fn until_error<S, T, F>(
+    state: S,
+    next: F,
+) -> impl Stream<Item = Result<T>> + Send + 'static
+where
+    S: Send + 'static,
+    T: Send + 'static,
+    F: for<'a> FnMut(&'a mut S) -> BoxFuture<'a, Result<Option<T>>> + Send + 'static,
+{
+    futures::stream::unfold(Some((state, next)), |held| async move {
+        let (mut state, mut next) = held?;
+        match next(&mut state).await {
+            Ok(Some(item)) => Some((Ok(item), Some((state, next)))),
+            Ok(None) => None,
+            Err(error) => Some((Err(error), None)),
+        }
+    })
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct ReadInfo {
     pub(crate) msg_count: u64,
@@ -51,6 +91,15 @@ pub struct TopicBatchStreamer {
     source: Option<BatchReader>,
     info: ReadInfo,
     token: Arc<Token>,
+}
+
+impl std::fmt::Debug for TopicBatchStreamer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TopicBatchStreamer")
+            .field("msg_count", &self.msg_count())
+            .field("closed", &self.token.is_closed())
+            .finish_non_exhaustive()
+    }
 }
 
 impl TopicBatchStreamer {
@@ -73,7 +122,11 @@ impl TopicBatchStreamer {
     }
 
     pub fn close_handle(&self) -> CloseHandle {
-        CloseHandle(self.token.clone())
+        CloseHandle::new(self.token.clone())
+    }
+
+    pub(crate) fn token(&self) -> &Arc<Token> {
+        &self.token
     }
 
     pub fn schema(&self) -> &SchemaRef {
@@ -113,6 +166,10 @@ impl TopicBatchStreamer {
         item
     }
 
+    pub fn into_stream(self) -> impl Stream<Item = Result<RecordBatch>> + Send + 'static {
+        until_error(self, |streamer| Box::pin(streamer.next_batch()))
+    }
+
     pub fn close(&mut self) {
         self.token.close();
         self.source = None;
@@ -136,6 +193,8 @@ mod tests {
 
     use arrow_array::Int64Array;
     use arrow_schema::{DataType, Field};
+
+    use futures::{StreamExt, TryStreamExt};
 
     use super::*;
     use crate::error::ErrorKind;
@@ -184,6 +243,34 @@ mod tests {
         assert_eq!(failed.kind(), ErrorKind::Stream);
         let closed = stream.next_batch().await.unwrap_err();
         assert_eq!(closed.kind(), ErrorKind::Closed);
+    }
+
+    fn push_input<S, E>(stream: S) -> S
+    where
+        S: futures::Stream<Item = std::result::Result<RecordBatch, E>> + Send + 'static,
+        E: std::error::Error + Send + Sync + 'static,
+    {
+        stream
+    }
+
+    #[tokio::test]
+    async fn stream_yields_batches() {
+        let stream = streamer(schema(), vec![batch(&[1, 2]), batch(&[3])], Tail::End).await;
+        let rows: Vec<usize> = push_input(stream.into_stream())
+            .map_ok(|b| b.num_rows())
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(rows, [2, 1]);
+    }
+
+    #[tokio::test]
+    async fn stream_ends_after_error() {
+        let stream = streamer(schema(), vec![batch(&[1])], Tail::Fail).await;
+        let items: Vec<_> = stream.into_stream().collect().await;
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].as_ref().unwrap().num_rows(), 1);
+        assert_eq!(items[1].as_ref().unwrap_err().kind(), ErrorKind::Stream);
     }
 
     #[tokio::test]

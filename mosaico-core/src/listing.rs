@@ -1,9 +1,11 @@
 use arrow_flight::{Criteria, FlightInfo};
-use prost::Message;
+use futures::Stream;
+use prost::{Message, encoding};
 
 use crate::client::MosaicoClient;
 use crate::comm::proto;
 use crate::error::{Error, ErrorKind, Result};
+use crate::read::streamer::until_error;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -20,7 +22,7 @@ impl SequenceCursor {
     pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Result<Self> {
         let bytes = bytes.into();
         match proto::flight::SequenceCursor::decode(bytes.as_slice()) {
-            Ok(cursor) if cursor.key.is_some() => Ok(Self(bytes.into_boxed_slice())),
+            Ok(_) if !bytes.is_empty() => Ok(Self(bytes.into_boxed_slice())),
             _ => Err(Error::invalid_argument("invalid sequence cursor")),
         }
     }
@@ -32,12 +34,10 @@ impl SequenceCursor {
     pub fn into_bytes(self) -> Vec<u8> {
         self.0.into_vec()
     }
-
-    fn to_proto(&self) -> Result<proto::flight::SequenceCursor> {
-        proto::flight::SequenceCursor::decode(&*self.0)
-            .map_err(|e| Error::invalid_argument("invalid sequence cursor").with_source(e))
-    }
 }
+
+const LIST_ITEM_CURSOR_FIELD: u32 = 1;
+const LIST_COMMAND_CURSOR_FIELD: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageStart {
@@ -83,6 +83,15 @@ pub struct SequenceNames {
     names: std::vec::IntoIter<String>,
 }
 
+impl std::fmt::Debug for SequenceNames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SequenceNames")
+            .field("page_size", &self.page_size)
+            .field("buffered", &self.names.len())
+            .finish_non_exhaustive()
+    }
+}
+
 impl SequenceNames {
     pub(crate) fn new(client: MosaicoClient, page_size: u32, order_by: SequenceOrder) -> Self {
         Self {
@@ -109,26 +118,55 @@ impl SequenceNames {
             self.names = page.names.into_iter();
         }
     }
+
+    pub fn into_stream(self) -> impl Stream<Item = Result<String>> + Send + 'static {
+        until_error(self, |names| Box::pin(names.next()))
+    }
 }
 
-pub(crate) fn criteria(limit: u32, start: &PageStart) -> Result<Criteria> {
+pub(crate) fn criteria(limit: u32, start: &PageStart) -> Criteria {
     use proto::flight::list_flights_cmd::Start;
-    let start = match start {
-        PageStart::First(SequenceOrder::CreatedAt) => {
-            Start::OrderBy(proto::flight::SequenceOrder::CreatedAt as i32)
+    let order = match start {
+        PageStart::First(SequenceOrder::CreatedAt) => proto::flight::SequenceOrder::CreatedAt,
+        PageStart::First(SequenceOrder::Name) => proto::flight::SequenceOrder::Name,
+        PageStart::After(cursor) => {
+            let mut expression =
+                proto::flight::ListFlightsCmd { limit, start: None }.encode_to_vec();
+            encoding::encode_key(
+                LIST_COMMAND_CURSOR_FIELD,
+                encoding::WireType::LengthDelimited,
+                &mut expression,
+            );
+            encoding::encode_varint(cursor.0.len() as u64, &mut expression);
+            expression.extend_from_slice(&cursor.0);
+            return Criteria {
+                expression: expression.into(),
+            };
         }
-        PageStart::First(SequenceOrder::Name) => {
-            Start::OrderBy(proto::flight::SequenceOrder::Name as i32)
-        }
-        PageStart::After(cursor) => Start::Cursor(cursor.to_proto()?),
     };
     let request = proto::flight::ListFlightsCmd {
         limit,
-        start: Some(start),
+        start: Some(Start::OrderBy(order as i32)),
     };
-    Ok(Criteria {
+    Criteria {
         expression: request.encode_to_vec().into(),
-    })
+    }
+}
+
+fn raw_field(mut message: &[u8], field: u32) -> Option<&[u8]> {
+    let mut found = None;
+    while !message.is_empty() {
+        let (tag, wire_type) = encoding::decode_key(&mut message).ok()?;
+        if tag == field && wire_type == encoding::WireType::LengthDelimited {
+            let len = usize::try_from(encoding::decode_varint(&mut message).ok()?).ok()?;
+            let (value, rest) = message.split_at_checked(len)?;
+            found = Some(value);
+            message = rest;
+        } else {
+            encoding::skip_field(wire_type, tag, &mut message, Default::default()).ok()?;
+        }
+    }
+    found
 }
 
 pub(crate) fn page_from_infos(infos: Vec<FlightInfo>, limit: u32) -> Result<SequencePage> {
@@ -140,12 +178,10 @@ pub(crate) fn page_from_infos(infos: Vec<FlightInfo>, limit: u32) -> Result<Sequ
             .last()
             .map(|info| info.app_metadata.clone())
             .unwrap_or_default();
-        let cursor = proto::flight::SequenceListItemAppMetadata::decode(last)
-            .ok()
-            .and_then(|item| item.cursor)
-            .filter(|cursor| cursor.key.is_some())
+        let cursor = raw_field(&last, LIST_ITEM_CURSOR_FIELD)
+            .and_then(|bytes| SequenceCursor::from_bytes(bytes).ok())
             .ok_or_else(|| Error::new(ErrorKind::Protocol, "sequence listing without a cursor"))?;
-        Some(SequenceCursor(cursor.encode_to_vec().into_boxed_slice()))
+        Some(cursor)
     };
     let names = infos
         .into_iter()
@@ -196,11 +232,11 @@ mod tests {
 
     #[test]
     fn criteria_matches_sdk() {
-        let first = criteria(50, &SequenceOrder::CreatedAt.into()).unwrap();
+        let first = criteria(50, &SequenceOrder::CreatedAt.into());
         assert_eq!(&first.expression[..], [0x08, 0x32, 0x10, 0x01]);
-        let all = criteria(0, &PageStart::default()).unwrap();
+        let all = criteria(0, &PageStart::default());
         assert_eq!(&all.expression[..], [0x10, 0x01]);
-        let name = criteria(0, &SequenceOrder::Name.into()).unwrap();
+        let name = criteria(0, &SequenceOrder::Name.into());
         assert_eq!(&name.expression[..], [0x10, 0x02]);
     }
 
@@ -209,7 +245,7 @@ mod tests {
         let bytes = created_cursor(1_700_000_000_000_000_000, 7).encode_to_vec();
         let cursor = SequenceCursor::from_bytes(bytes.clone()).unwrap();
         assert_eq!(cursor.as_bytes(), bytes);
-        let sent = criteria(5, &(&cursor).into()).unwrap();
+        let sent = criteria(5, &(&cursor).into());
         let request = proto::flight::ListFlightsCmd::decode(sent.expression).unwrap();
         assert_eq!(request.limit, 5);
         let Some(proto::flight::list_flights_cmd::Start::Cursor(sent)) = request.start else {
@@ -262,6 +298,44 @@ mod tests {
         let keyless = proto::flight::SequenceCursor { key: None };
         let error = page_from_infos(vec![info("a", Some(keyless))], 1).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Protocol);
+    }
+
+    #[test]
+    fn cursor_unknown_fields_kept() {
+        let mut cursor = name_cursor("b").encode_to_vec();
+        cursor.extend_from_slice(&[0x48, 0x01]);
+        let mut metadata = vec![0x0a, cursor.len() as u8];
+        metadata.extend_from_slice(&cursor);
+        metadata.extend_from_slice(&[0x28, 0x07]);
+        let last = FlightInfo::new()
+            .with_descriptor(FlightDescriptor::new_path(vec!["b".to_owned()]))
+            .with_app_metadata(metadata);
+        let page = page_from_infos(vec![info("a", Some(name_cursor("a"))), last], 2).unwrap();
+        let next = page.next_cursor.unwrap();
+        assert_eq!(next.as_bytes(), cursor);
+        let sent = criteria(5, &(&next).into());
+        let mut expected = proto::flight::ListFlightsCmd {
+            limit: 5,
+            start: None,
+        }
+        .encode_to_vec();
+        expected.push(0x1a);
+        expected.push(cursor.len() as u8);
+        expected.extend_from_slice(&cursor);
+        assert_eq!(&sent.expression[..], expected);
+        let request = proto::flight::ListFlightsCmd::decode(sent.expression).unwrap();
+        assert_eq!(
+            request.start,
+            Some(proto::flight::list_flights_cmd::Start::Cursor(name_cursor(
+                "b"
+            )))
+        );
+    }
+
+    #[test]
+    fn cursor_new_key_accepted() {
+        let cursor = SequenceCursor::from_bytes(vec![0x1a, 0x01, b'x']).unwrap();
+        assert_eq!(cursor.as_bytes(), [0x1a, 0x01, b'x']);
     }
 
     #[test]

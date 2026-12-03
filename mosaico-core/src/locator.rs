@@ -19,15 +19,24 @@ pub(crate) fn sequence_name(raw: &str) -> Result<&str> {
     Ok(name)
 }
 
+pub(crate) fn topic_locator(sequence: &str, topic: &str) -> Result<String> {
+    Ok(format!("{}{}", sequence_name(sequence)?, topic_name(topic)))
+}
+
 #[doc(hidden)]
 pub fn check_sequence_name(raw: &str) -> Result<()> {
     new_sequence_name(raw).map(drop)
 }
 
 pub(crate) fn new_sequence_name(raw: &str) -> Result<&str> {
-    let name = sequence_name(raw)?;
-    check_new_name("sequence", raw, name, false)?;
-    Ok(name)
+    if raw.contains('/') {
+        return Err(Error::new(
+            ErrorKind::InvalidArgument,
+            format!("invalid sequence name '{raw}': '/' is not allowed"),
+        ));
+    }
+    check_new_name("sequence", raw, raw, false)?;
+    Ok(raw)
 }
 
 pub(crate) fn new_topic_name(raw: &str) -> Result<String> {
@@ -91,8 +100,10 @@ mod tests {
 
     #[test]
     fn sequence_name_rules() {
-        assert_eq!(new_sequence_name("/run_01-a/").unwrap(), "run_01-a");
-        for bad in ["", "/", "a/b", "_run", "run 1", "run.1", "rün"] {
+        assert_eq!(new_sequence_name("run_01-a").unwrap(), "run_01-a");
+        for bad in [
+            "", "/", "a/b", "/run", "run/", "/run/", "_run", "run 1", "run.1", "rün",
+        ] {
             let error = new_sequence_name(bad).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidArgument, "{bad}");
         }

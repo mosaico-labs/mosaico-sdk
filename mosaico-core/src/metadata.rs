@@ -9,13 +9,41 @@ use crate::error::{Error, ErrorKind, Result};
 
 mod finite;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "Map<String, Value>")]
-pub struct UserMetadata(Map<String, Value>);
+#[derive(Debug, Clone, Default)]
+pub struct UserMetadata {
+    map: Map<String, Value>,
+    text: Option<String>,
+}
+
+impl PartialEq for UserMetadata {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+    }
+}
+
+impl Eq for UserMetadata {}
+
+impl Serialize for UserMetadata {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.map.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for UserMetadata {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let map = Map::deserialize(deserializer)?;
+        Self::try_from(map).map_err(serde::de::Error::custom)
+    }
+}
 
 impl UserMetadata {
     pub fn new() -> Self {
-        Self(Map::new())
+        Self::default()
     }
 
     pub fn from_serialize<T: Serialize + ?Sized>(value: &T) -> Result<Self> {
@@ -31,7 +59,9 @@ impl UserMetadata {
         let value: Value = serde_json::from_str(text).map_err(|e| {
             Error::invalid_argument(format!("user metadata is not valid JSON: {e}"))
         })?;
-        Self::try_from(value)
+        let mut metadata = Self::try_from(value)?;
+        metadata.text = Some(text.to_owned());
+        Ok(metadata)
     }
 
     pub fn insert(
@@ -50,44 +80,52 @@ impl UserMetadata {
         }
         check_value(&json, &key)?;
         check_finite(&value, &key)?;
-        Ok(self.0.insert(key, json))
+        self.text = None;
+        Ok(self.map.insert(key, json))
     }
 
     pub fn remove(&mut self, key: &str) -> Option<Value> {
-        self.0.remove(key)
+        let removed = self.map.remove(key);
+        if removed.is_some() {
+            self.text = None;
+        }
+        removed
     }
 
     pub fn get(&self, key: &str) -> Option<&Value> {
-        self.0.get(key)
+        self.map.get(key)
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.map.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.map.is_empty()
     }
 
     pub fn as_map(&self) -> &Map<String, Value> {
-        &self.0
+        &self.map
     }
 
     pub fn into_map(self) -> Map<String, Value> {
-        self.0
+        self.map
     }
 
     pub fn deserialize_as<T: DeserializeOwned>(&self) -> Result<T> {
-        T::deserialize(&self.0)
+        T::deserialize(&self.map)
             .map_err(|e| Error::schema(format!("user metadata does not match the type: {e}")))
     }
 
     pub fn to_json(&self) -> String {
-        serde_json::to_string(&self.0).unwrap_or_default()
+        match &self.text {
+            Some(text) => text.clone(),
+            None => serde_json::to_string(&self.map).unwrap_or_default(),
+        }
     }
 
     pub(crate) fn to_wire(&self) -> Vec<u8> {
-        serde_json::to_vec(&self.0).unwrap_or_default()
+        self.to_json().into_bytes()
     }
 }
 
@@ -96,7 +134,7 @@ impl TryFrom<Map<String, Value>> for UserMetadata {
 
     fn try_from(map: Map<String, Value>) -> Result<Self> {
         check_keys(&map, "")?;
-        Ok(Self(map))
+        Ok(Self { map, text: None })
     }
 }
 
@@ -124,13 +162,13 @@ impl std::str::FromStr for UserMetadata {
 
 impl From<UserMetadata> for Map<String, Value> {
     fn from(metadata: UserMetadata) -> Self {
-        metadata.0
+        metadata.map
     }
 }
 
 impl From<UserMetadata> for Value {
     fn from(metadata: UserMetadata) -> Self {
-        Value::Object(metadata.0)
+        Value::Object(metadata.map)
     }
 }
 
@@ -236,7 +274,10 @@ impl StoredMetadata {
 
 fn parse_stored(text: &str) -> Parsed {
     match serde_json::from_str::<Value>(text) {
-        Ok(Value::Object(map)) => Ok(Some(UserMetadata(map))),
+        Ok(Value::Object(map)) => Ok(Some(UserMetadata {
+            map,
+            text: Some(text.to_owned()),
+        })),
         Ok(Value::Null) => Ok(None),
         Ok(other) => Err(format!(
             "is {}, not a JSON object; user_metadata_json() returns it as stored",
@@ -261,6 +302,17 @@ mod tests {
 
     fn refused(text: &str) -> Error {
         UserMetadata::from_json(text).unwrap_err()
+    }
+
+    #[test]
+    fn big_integers_exact() {
+        let text = r#"{"big": 1180591620717411303424, "neg": -1180591620717411303425}"#;
+        let mut metadata = UserMetadata::from_json(text).unwrap();
+        assert_eq!(metadata.to_wire(), text.as_bytes());
+        assert_eq!(metadata.to_json(), text);
+        metadata.insert("rate", 10).unwrap();
+        let sent: Value = serde_json::from_slice(&metadata.to_wire()).unwrap();
+        assert_eq!(sent["rate"], 10);
     }
 
     #[test]

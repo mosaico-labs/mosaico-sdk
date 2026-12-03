@@ -4,122 +4,74 @@ use crate::comm::proto;
 use crate::error::Result;
 use crate::time::{Timestamp, TimestampRange};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Operator {
-    Eq,
-    Neq,
-    Lt,
-    Leq,
-    Gt,
-    Geq,
-    Between,
-    Outside,
-    In,
-    Match,
-    Ex,
-    Nex,
-    #[doc(hidden)]
-    Unsupported(i32),
+macro_rules! named {
+    ($enum:ident, $proto:ident, $($variant:ident = $name:literal => $code:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
+        pub enum $enum {
+            $($variant),+
+        }
+
+        impl $enum {
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name),+
+                }
+            }
+
+            pub fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $($name => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
+            pub(crate) fn to_proto(self) -> i32 {
+                match self {
+                    $(Self::$variant => proto::query::$proto::$code as i32),+
+                }
+            }
+
+            #[cfg(test)]
+            pub(crate) fn from_proto(code: i32) -> Option<Self> {
+                [$(Self::$variant),+].into_iter().find(|value| value.to_proto() == code)
+            }
+        }
+    };
 }
 
-impl Operator {
-    #[doc(hidden)]
-    pub fn from_proto(value: i32) -> Self {
-        use proto::query::Operator as P;
-        match P::try_from(value) {
-            Ok(P::Eq) => Self::Eq,
-            Ok(P::Ne) => Self::Neq,
-            Ok(P::Lt) => Self::Lt,
-            Ok(P::Le) => Self::Leq,
-            Ok(P::Gt) => Self::Gt,
-            Ok(P::Ge) => Self::Geq,
-            Ok(P::Between) => Self::Between,
-            Ok(P::Outside) => Self::Outside,
-            Ok(P::In) => Self::In,
-            Ok(P::Match) => Self::Match,
-            Ok(P::Ex) => Self::Ex,
-            Ok(P::Nex) => Self::Nex,
-            Ok(P::Unspecified) | Err(_) => Self::Unsupported(value),
-        }
-    }
+named!(
+    Operator,
+    Operator,
+    Eq = "eq" => Eq,
+    Neq = "neq" => Ne,
+    Lt = "lt" => Lt,
+    Leq = "leq" => Le,
+    Gt = "gt" => Gt,
+    Geq = "geq" => Ge,
+    Between = "between" => Between,
+    Outside = "outside" => Outside,
+    In = "in" => In,
+    Match = "match" => Match,
+    Ex = "ex" => Ex,
+    Nex = "nex" => Nex,
+);
 
-    pub(crate) fn to_proto(self) -> i32 {
-        use proto::query::Operator as P;
-        match self {
-            Self::Eq => P::Eq as i32,
-            Self::Neq => P::Ne as i32,
-            Self::Lt => P::Lt as i32,
-            Self::Leq => P::Le as i32,
-            Self::Gt => P::Gt as i32,
-            Self::Geq => P::Ge as i32,
-            Self::Between => P::Between as i32,
-            Self::Outside => P::Outside as i32,
-            Self::In => P::In as i32,
-            Self::Match => P::Match as i32,
-            Self::Ex => P::Ex as i32,
-            Self::Nex => P::Nex as i32,
-            Self::Unsupported(value) => value,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum Aggregator {
-    Max,
-    Min,
-    Range,
-    Count,
-    CountValid,
-    Mean,
-    Var,
-    Std,
-    First,
-    Last,
-    Rate,
-    #[doc(hidden)]
-    Unsupported(i32),
-}
-
-impl Aggregator {
-    #[doc(hidden)]
-    pub fn from_proto(value: i32) -> Self {
-        use proto::query::Aggregator as P;
-        match P::try_from(value) {
-            Ok(P::Max) => Self::Max,
-            Ok(P::Min) => Self::Min,
-            Ok(P::Range) => Self::Range,
-            Ok(P::Count) => Self::Count,
-            Ok(P::CountValid) => Self::CountValid,
-            Ok(P::Mean) => Self::Mean,
-            Ok(P::Var) => Self::Var,
-            Ok(P::Std) => Self::Std,
-            Ok(P::First) => Self::First,
-            Ok(P::Last) => Self::Last,
-            Ok(P::Rate) => Self::Rate,
-            Ok(P::P50 | P::P90 | P::P99 | P::Unspecified) | Err(_) => Self::Unsupported(value),
-        }
-    }
-
-    pub(crate) fn to_proto(self) -> i32 {
-        use proto::query::Aggregator as P;
-        match self {
-            Self::Max => P::Max as i32,
-            Self::Min => P::Min as i32,
-            Self::Range => P::Range as i32,
-            Self::Count => P::Count as i32,
-            Self::CountValid => P::CountValid as i32,
-            Self::Mean => P::Mean as i32,
-            Self::Var => P::Var as i32,
-            Self::Std => P::Std as i32,
-            Self::First => P::First as i32,
-            Self::Last => P::Last as i32,
-            Self::Rate => P::Rate as i32,
-            Self::Unsupported(value) => value,
-        }
-    }
-}
+named!(
+    Aggregator,
+    Aggregator,
+    Max = "max" => Max,
+    Min = "min" => Min,
+    Range = "range" => Range,
+    Count = "count" => Count,
+    CountValid = "count_valid" => CountValid,
+    Mean = "mean" => Mean,
+    Var = "var" => Var,
+    Std = "std" => Std,
+    First = "first" => First,
+    Last = "last" => Last,
+    Rate = "rate" => Rate,
+);
 
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -178,7 +130,20 @@ macro_rules! value_from {
                 Self::$array(values.into_iter().map($convert).collect())
             }
         }
+
+        impl sealed::Sealed for $source {}
+
+        impl Scalar for $source {
+            fn pair(min: Self, max: Self) -> Value {
+                Value::$array(vec![$convert(min), $convert(max)])
+            }
+        }
     )+};
+}
+
+pub trait Scalar: sealed::Sealed + Into<Value> {
+    #[doc(hidden)]
+    fn pair(min: Self, max: Self) -> Value;
 }
 
 value_from!(Integer, IntegerArray, i64::from, i64, i32, u32);
@@ -191,7 +156,6 @@ value_from!(Integer, IntegerArray, Timestamp::as_ns, Timestamp);
 pub(crate) enum Operand {
     None,
     One(Value),
-    Pair(Value, Value),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -210,13 +174,6 @@ impl Condition {
         Self {
             op,
             operand: Operand::One(value),
-        }
-    }
-
-    fn pair(op: Operator, min: Value, max: Value) -> Self {
-        Self {
-            op,
-            operand: Operand::Pair(min, max),
         }
     }
 
@@ -244,12 +201,12 @@ impl Condition {
         Self::one(Operator::Geq, value.into())
     }
 
-    pub fn between<T: Into<Value>>(min: T, max: T) -> Self {
-        Self::pair(Operator::Between, min.into(), max.into())
+    pub fn between<T: Scalar>(min: T, max: T) -> Self {
+        Self::one(Operator::Between, T::pair(min, max))
     }
 
-    pub fn outside<T: Into<Value>>(min: T, max: T) -> Self {
-        Self::pair(Operator::Outside, min.into(), max.into())
+    pub fn outside<T: Scalar>(min: T, max: T) -> Self {
+        Self::one(Operator::Outside, T::pair(min, max))
     }
 
     pub fn in_(values: impl Into<Value>) -> Self {
@@ -276,7 +233,6 @@ impl Condition {
         let value = match &self.operand {
             Operand::None => None,
             Operand::One(value) => Some(value.to_proto()),
-            Operand::Pair(min, max) => pair_value(min, max).map(|value| value.to_proto()),
         };
         proto::query::Condition {
             op: self.op.to_proto(),
@@ -285,126 +241,146 @@ impl Condition {
     }
 }
 
-pub(crate) fn pair_value(min: &Value, max: &Value) -> Option<Value> {
-    Some(match (min, max) {
-        (Value::Integer(a), Value::Integer(b)) => Value::IntegerArray(vec![*a, *b]),
-        (Value::Float(a), Value::Float(b)) => Value::FloatArray(vec![*a, *b]),
-        (Value::Text(a), Value::Text(b)) => Value::TextArray(vec![a.clone(), b.clone()]),
-        (Value::Boolean(a), Value::Boolean(b)) => Value::BooleanArray(vec![*a, *b]),
-        _ => return None,
-    })
+macro_rules! conditions {
+    () => {
+        pub fn eq(self, value: impl Into<Value>) -> QueryExpression {
+            self.expression(Condition::eq(value))
+        }
+
+        pub fn neq(self, value: impl Into<Value>) -> QueryExpression {
+            self.expression(Condition::neq(value))
+        }
+
+        pub fn lt(self, value: impl Into<Value>) -> QueryExpression {
+            self.expression(Condition::lt(value))
+        }
+
+        pub fn leq(self, value: impl Into<Value>) -> QueryExpression {
+            self.expression(Condition::leq(value))
+        }
+
+        pub fn gt(self, value: impl Into<Value>) -> QueryExpression {
+            self.expression(Condition::gt(value))
+        }
+
+        pub fn geq(self, value: impl Into<Value>) -> QueryExpression {
+            self.expression(Condition::geq(value))
+        }
+
+        pub fn between<T: Scalar>(self, min: T, max: T) -> QueryExpression {
+            self.expression(Condition::between(min, max))
+        }
+
+        pub fn outside<T: Scalar>(self, min: T, max: T) -> QueryExpression {
+            self.expression(Condition::outside(min, max))
+        }
+
+        pub fn in_(self, values: impl Into<Value>) -> QueryExpression {
+            self.expression(Condition::in_(values))
+        }
+
+        pub fn match_(self, pattern: impl Into<String>) -> QueryExpression {
+            self.expression(Condition::match_(pattern))
+        }
+    };
 }
 
 #[derive(Debug, Clone)]
 pub struct QueryableField {
     path: String,
-    aggregator: Option<Aggregator>,
 }
 
 impl QueryableField {
     pub fn new(path: impl Into<String>) -> Self {
-        Self {
-            path: path.into(),
-            aggregator: None,
-        }
+        Self { path: path.into() }
     }
 
-    fn aggregated(mut self, aggregator: Aggregator) -> Self {
-        self.aggregator = Some(aggregator);
-        self
+    fn aggregated(self, aggregator: Aggregator) -> AggregatedField {
+        AggregatedField {
+            path: self.path,
+            aggregator,
+        }
     }
 
     fn expression(self, condition: Condition) -> QueryExpression {
         QueryExpression {
             field: self.path,
-            aggregator: self.aggregator,
+            aggregator: None,
             condition,
         }
     }
 
-    pub fn max(self) -> Self {
+    pub fn ex(self, exists: bool) -> QueryExpression {
+        self.expression(Condition::ex(exists))
+    }
+
+    pub fn max(self) -> AggregatedField {
         self.aggregated(Aggregator::Max)
     }
 
-    pub fn min(self) -> Self {
+    pub fn min(self) -> AggregatedField {
         self.aggregated(Aggregator::Min)
     }
 
-    pub fn range(self) -> Self {
+    pub fn range(self) -> AggregatedField {
         self.aggregated(Aggregator::Range)
     }
 
-    pub fn count(self) -> Self {
+    pub fn count(self) -> AggregatedField {
         self.aggregated(Aggregator::Count)
     }
 
-    pub fn count_valid(self) -> Self {
+    pub fn count_valid(self) -> AggregatedField {
         self.aggregated(Aggregator::CountValid)
     }
 
-    pub fn mean(self) -> Self {
+    pub fn mean(self) -> AggregatedField {
         self.aggregated(Aggregator::Mean)
     }
 
-    pub fn var(self) -> Self {
+    pub fn var(self) -> AggregatedField {
         self.aggregated(Aggregator::Var)
     }
 
-    pub fn std(self) -> Self {
+    pub fn std(self) -> AggregatedField {
         self.aggregated(Aggregator::Std)
     }
 
-    pub fn first(self) -> Self {
+    pub fn first(self) -> AggregatedField {
         self.aggregated(Aggregator::First)
     }
 
-    pub fn last(self) -> Self {
+    pub fn last(self) -> AggregatedField {
         self.aggregated(Aggregator::Last)
     }
 
-    pub fn rate(self) -> Self {
+    pub fn rate(self) -> AggregatedField {
         self.aggregated(Aggregator::Rate)
     }
 
-    pub fn eq(self, value: impl Into<Value>) -> QueryExpression {
-        self.expression(Condition::eq(value))
+    conditions!();
+}
+
+#[derive(Debug, Clone)]
+pub struct AggregatedField {
+    path: String,
+    aggregator: Aggregator,
+}
+
+impl AggregatedField {
+    pub fn aggregator(&self) -> Aggregator {
+        self.aggregator
     }
 
-    pub fn neq(self, value: impl Into<Value>) -> QueryExpression {
-        self.expression(Condition::neq(value))
+    fn expression(self, condition: Condition) -> QueryExpression {
+        QueryExpression {
+            field: self.path,
+            aggregator: Some(self.aggregator),
+            condition,
+        }
     }
 
-    pub fn lt(self, value: impl Into<Value>) -> QueryExpression {
-        self.expression(Condition::lt(value))
-    }
-
-    pub fn leq(self, value: impl Into<Value>) -> QueryExpression {
-        self.expression(Condition::leq(value))
-    }
-
-    pub fn gt(self, value: impl Into<Value>) -> QueryExpression {
-        self.expression(Condition::gt(value))
-    }
-
-    pub fn geq(self, value: impl Into<Value>) -> QueryExpression {
-        self.expression(Condition::geq(value))
-    }
-
-    pub fn between<T: Into<Value>>(self, min: T, max: T) -> QueryExpression {
-        self.expression(Condition::between(min, max))
-    }
-
-    pub fn outside<T: Into<Value>>(self, min: T, max: T) -> QueryExpression {
-        self.expression(Condition::outside(min, max))
-    }
-
-    pub fn in_(self, values: impl Into<Value>) -> QueryExpression {
-        self.expression(Condition::in_(values))
-    }
-
-    pub fn match_(self, pattern: impl Into<String>) -> QueryExpression {
-        self.expression(Condition::match_(pattern))
-    }
+    conditions!();
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -482,102 +458,65 @@ pub(crate) enum Entry {
     Created(TimestampRange),
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct QuerySequence {
-    pub(crate) entries: Vec<(CatalogKey, Entry)>,
+macro_rules! catalog_part {
+    ($name:ident, $topic:literal) => {
+        #[derive(Debug, Clone, Default, PartialEq)]
+        pub struct $name {
+            pub(crate) entries: Vec<(CatalogKey, Entry)>,
+        }
+
+        impl $name {
+            pub fn new() -> Self {
+                Self::default()
+            }
+
+            fn push(mut self, key: CatalogKey, entry: Entry) -> Self {
+                self.entries.push((key, entry));
+                self
+            }
+
+            pub fn with_name(self, name: impl Into<String>) -> Self {
+                self.push(
+                    CatalogKey::Name,
+                    Entry::Condition(Condition::eq(name.into())),
+                )
+            }
+
+            pub fn with_name_match(self, pattern: impl Into<String>) -> Self {
+                self.push(
+                    CatalogKey::Name,
+                    Entry::Condition(Condition::match_(pattern)),
+                )
+            }
+
+            pub fn with_created_timestamp(self, range: impl Into<TimestampRange>) -> Self {
+                self.push(CatalogKey::CreatedAt, Entry::Created(range.into()))
+            }
+
+            pub fn with_user_metadata(self, key: impl Into<String>, condition: Condition) -> Self {
+                self.push(
+                    CatalogKey::Metadata(key.into()),
+                    Entry::Condition(condition),
+                )
+            }
+
+            #[doc(hidden)]
+            pub fn with_condition(self, key: &str, condition: Condition) -> Self {
+                self.push(CatalogKey::parse(key, $topic), Entry::Condition(condition))
+            }
+        }
+    };
 }
 
-impl QuerySequence {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn push(mut self, key: CatalogKey, entry: Entry) -> Self {
-        self.entries.push((key, entry));
-        self
-    }
-
-    pub fn with_name(self, name: impl Into<String>) -> Self {
-        self.push(
-            CatalogKey::Name,
-            Entry::Condition(Condition::eq(name.into())),
-        )
-    }
-
-    pub fn with_name_match(self, pattern: impl Into<String>) -> Self {
-        self.push(
-            CatalogKey::Name,
-            Entry::Condition(Condition::match_(pattern)),
-        )
-    }
-
-    pub fn with_created_timestamp(self, range: impl Into<TimestampRange>) -> Self {
-        self.push(CatalogKey::CreatedAt, Entry::Created(range.into()))
-    }
-
-    pub fn with_user_metadata(self, key: impl Into<String>, condition: Condition) -> Self {
-        self.push(
-            CatalogKey::Metadata(key.into()),
-            Entry::Condition(condition),
-        )
-    }
-
-    #[doc(hidden)]
-    pub fn with_condition(self, key: &str, condition: Condition) -> Self {
-        self.push(CatalogKey::parse(key, false), Entry::Condition(condition))
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct QueryTopic {
-    pub(crate) entries: Vec<(CatalogKey, Entry)>,
-}
+catalog_part!(QuerySequence, false);
+catalog_part!(QueryTopic, true);
 
 impl QueryTopic {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn push(mut self, key: CatalogKey, entry: Entry) -> Self {
-        self.entries.push((key, entry));
-        self
-    }
-
-    pub fn with_name(self, name: impl Into<String>) -> Self {
-        self.push(
-            CatalogKey::Name,
-            Entry::Condition(Condition::eq(name.into())),
-        )
-    }
-
-    pub fn with_name_match(self, pattern: impl Into<String>) -> Self {
-        self.push(
-            CatalogKey::Name,
-            Entry::Condition(Condition::match_(pattern)),
-        )
-    }
-
     pub fn with_ontology_tag(self, ontology_tag: impl Into<String>) -> Self {
         self.push(
             CatalogKey::OntologyTag,
             Entry::Condition(Condition::eq(ontology_tag.into())),
         )
-    }
-
-    pub fn with_created_timestamp(self, range: impl Into<TimestampRange>) -> Self {
-        self.push(CatalogKey::CreatedAt, Entry::Created(range.into()))
-    }
-
-    pub fn with_user_metadata(self, key: impl Into<String>, condition: Condition) -> Self {
-        self.push(
-            CatalogKey::Metadata(key.into()),
-            Entry::Condition(condition),
-        )
-    }
-
-    #[doc(hidden)]
-    pub fn with_condition(self, key: &str, condition: Condition) -> Self {
-        self.push(CatalogKey::parse(key, true), Entry::Condition(condition))
     }
 }
 
@@ -718,12 +657,33 @@ mod tests {
     #[test]
     fn proto_codes() {
         for code in 0..16 {
-            assert_eq!(Operator::from_proto(code).to_proto(), code);
-            assert_eq!(Aggregator::from_proto(code).to_proto(), code);
+            let operator = Operator::from_proto(code);
+            assert_eq!(operator.map(Operator::to_proto), operator.and(Some(code)));
+            let aggregator = Aggregator::from_proto(code);
+            assert_eq!(
+                aggregator.map(Aggregator::to_proto),
+                aggregator.and(Some(code))
+            );
         }
-        assert_eq!(Operator::from_proto(2), Operator::Neq);
-        assert_eq!(Aggregator::from_proto(11), Aggregator::Unsupported(11));
-        assert_eq!(Aggregator::from_proto(14), Aggregator::Count);
+        assert_eq!(Operator::from_proto(2), Some(Operator::Neq));
+        assert_eq!(Aggregator::from_proto(11), None);
+        assert_eq!(Aggregator::from_proto(14), Some(Aggregator::Count));
+        assert_eq!(Operator::from_proto(0), None);
+    }
+
+    #[test]
+    fn names_round_trip() {
+        for name in ["eq", "neq", "between", "match", "nex"] {
+            assert_eq!(Operator::from_name(name).map(Operator::name), Some(name));
+        }
+        for name in ["max", "count_valid", "rate"] {
+            assert_eq!(
+                Aggregator::from_name(name).map(Aggregator::name),
+                Some(name)
+            );
+        }
+        assert_eq!(Operator::from_name("ne"), None);
+        assert_eq!(Aggregator::from_name("p50"), None);
     }
 
     #[test]

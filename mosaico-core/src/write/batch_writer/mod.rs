@@ -16,7 +16,7 @@ use prost::Message;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
-use crate::comm::budget::{QUEUE_MESSAGES, WriteBudget, limits};
+use crate::comm::budget::{QUEUE_MESSAGES, WriteBudget, target};
 use crate::comm::connection::Connection;
 use crate::comm::proto;
 use crate::error::{Error, ErrorKind, Result};
@@ -92,7 +92,6 @@ pub(crate) struct BatchWriter {
     shapes: Vec<DataType>,
     accepted: Option<(SchemaRef, Conversion)>,
     target_bytes: usize,
-    record_limit: usize,
     queue: Queue,
     unsent: VecDeque<Piece>,
     failure: Failure,
@@ -109,8 +108,10 @@ impl BatchWriter {
         schema: SchemaRef,
         token: Arc<Token>,
         interrupter: Interrupter,
+        reset_on_interrupt: bool,
     ) -> Self {
-        let (limit, target_bytes) = limits(connection.info());
+        let limit = reporter.limit();
+        let target_bytes = target(limit);
         let options = connection.write_options().clone();
         let schema = plain_schema(&schema);
         let descriptor = FlightDescriptor::new_cmd(
@@ -137,6 +138,7 @@ impl BatchWriter {
             frames,
             reporter,
             interrupter: interrupter.clone(),
+            reset_on_interrupt,
         };
         let pending = Pending {
             target: target_bytes,
@@ -188,7 +190,6 @@ impl BatchWriter {
             shapes,
             accepted: None,
             target_bytes,
-            record_limit: limit,
             queue,
             unsent: VecDeque::new(),
             failure,
@@ -204,10 +205,6 @@ impl BatchWriter {
 
     pub(crate) fn target_bytes(&self) -> usize {
         self.target_bytes
-    }
-
-    pub(crate) fn record_limit(&self) -> usize {
-        self.record_limit
     }
 
     pub(crate) fn interrupted(&self) -> bool {
@@ -331,6 +328,11 @@ impl BatchWriter {
     }
 
     pub(crate) async fn conform(&mut self, batch: RecordBatch) -> Result<RecordBatch> {
+        let conversion = self.accept(&batch)?;
+        self.convert(batch, conversion).await
+    }
+
+    pub(crate) fn accept(&mut self, batch: &RecordBatch) -> Result<Conversion> {
         let schema = batch.schema();
         let conversion = match &self.accepted {
             Some((accepted, conversion)) if Arc::ptr_eq(accepted, &schema) => *conversion,
@@ -340,7 +342,15 @@ impl BatchWriter {
                 conversion
             }
         };
-        self.check_nulls(&batch)?;
+        self.check_nulls(batch)?;
+        Ok(conversion)
+    }
+
+    pub(crate) async fn convert(
+        &self,
+        batch: RecordBatch,
+        conversion: Conversion,
+    ) -> Result<RecordBatch> {
         let schema = self.schema.clone();
         match conversion {
             Conversion::None => return Ok(batch),
@@ -473,6 +483,7 @@ struct Encoding {
     frames: mpsc::Sender<Frame>,
     reporter: Arc<Reporter>,
     interrupter: Interrupter,
+    reset_on_interrupt: bool,
 }
 
 impl Encoding {
@@ -585,6 +596,9 @@ async fn encode_loop(
             let _ = done.send(());
         }
         if finish {
+            if encoding.reset_on_interrupt && encoding.interrupter.interrupted() {
+                return Err(interrupted_error());
+            }
             let _ = encoding.frames.send(Frame::End).await;
             return Ok(());
         }
@@ -686,7 +700,6 @@ mod tests {
             shapes: vec![shape(&DataType::Int64)],
             accepted: None,
             target_bytes: target,
-            record_limit: target,
             queue: Queue::new(target, Arc::new(WriteBudget::new(1 << 20))),
             unsent: VecDeque::new(),
             failure: Failure::default(),
@@ -828,6 +841,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pressure_sends_pending() {
+        let connection = Connection::offline(1 << 20);
+        let (frames, mut sent) = mpsc::channel(8);
+        let encoding = Encoding {
+            encoder: Arc::new(Encoder {
+                schema: rows(0..1).schema(),
+                options: connection.write_options().clone(),
+                limit: 1 << 20,
+            }),
+            frames,
+            reporter: Arc::new(Reporter::new(
+                "/t".to_owned(),
+                "run/t".to_owned(),
+                connection.clone(),
+            )),
+            interrupter: Interrupter::new(),
+            reset_on_interrupt: false,
+        };
+        let pending = Pending {
+            target: 1 << 20,
+            policy: FlushPolicy::default(),
+            queued: Vec::new(),
+            bytes: 0,
+            cost: 0,
+            rows: 0,
+            since: None,
+        };
+        let piece = Piece {
+            batch: rows(0..3),
+            bytes: 24,
+            since: None,
+            urgent: false,
+        };
+        let budget = Arc::new(WriteBudget::new(piece.cost()));
+        let queue = Queue::new(1 << 20, budget.clone());
+        let (input, received) = mpsc::unbounded_channel();
+        let pressure = Some(budget.pressure());
+        let header = FlightData::default();
+        let task = tokio::spawn(encode_loop(received, header, pending, encoding, pressure));
+        assert!(matches!(sent.recv().await, Some(Frame::Data(_, _))));
+        let permit = queue.acquire(piece.cost()).await.unwrap();
+        input.send(Input::Batch(piece.queued(permit))).unwrap();
+        let held = tokio::time::timeout(Duration::from_millis(50), sent.recv()).await;
+        assert!(held.is_err());
+        let other = Semaphore::new(100);
+        let waiting = tokio::spawn(async move { budget.acquire(1, &other).await.is_some() });
+        let frame = tokio::time::timeout(Duration::from_secs(1), sent.recv()).await;
+        let frame = frame.unwrap();
+        assert!(matches!(&frame, Some(Frame::Data(_, permits)) if permits.len() == 1));
+        drop(frame);
+        assert!(waiting.await.unwrap());
+        drop(input);
+        let ended = task.await.unwrap().unwrap_err();
+        assert_eq!(ended.kind(), ErrorKind::Closed);
+    }
+
+    #[tokio::test]
     async fn permits_kept_without_pressure() {
         let budget = Arc::new(WriteBudget::new(10));
         let queue = Queue::new(10, budget.clone());
@@ -880,6 +950,92 @@ mod tests {
         }
     }
 
+    async fn recording_server(
+        listener: tokio::net::TcpListener,
+        outcomes: mpsc::UnboundedSender<&'static str>,
+    ) {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let outcomes = outcomes.clone();
+            tokio::spawn(async move {
+                let mut conn = h2::server::handshake(socket).await.unwrap();
+                while let Some(Ok((request, mut respond))) = conn.accept().await {
+                    let outcomes = outcomes.clone();
+                    tokio::spawn(async move {
+                        let mut body = request.into_body();
+                        let outcome = loop {
+                            match body.data().await {
+                                Some(Ok(chunk)) => {
+                                    let _ = body.flow_control().release_capacity(chunk.len());
+                                }
+                                Some(Err(_)) => break "reset",
+                                None => break "ended",
+                            }
+                        };
+                        let _ = outcomes.send(outcome);
+                        if outcome == "ended" {
+                            let response = http::Response::builder()
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .unwrap();
+                            let mut send = respond.send_response(response, false).unwrap();
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            let _ = send.send_trailers(trailers);
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn interrupted_end_per_policy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (outcomes, mut recorded) = mpsc::unbounded_channel();
+        tokio::spawn(recording_server(listener, outcomes));
+        let connection = Connection::offline_at(1 << 20, port);
+        for (reset, expected) in [(true, "reset"), (false, "ended")] {
+            let reporter = Arc::new(Reporter::new(
+                "/t".to_owned(),
+                "run/t".to_owned(),
+                connection.clone(),
+            ));
+            let schema = Arc::new(Schema::new(vec![Field::new(
+                "timestamp_ns",
+                DataType::Int64,
+                false,
+            )]));
+            let interrupter = Interrupter::new();
+            let mut writer = BatchWriter::open(
+                &connection,
+                reporter,
+                String::new(),
+                schema,
+                connection.scope().token(),
+                interrupter.clone(),
+                reset,
+            );
+            let column: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
+            let batch = RecordBatch::try_from_iter([("timestamp_ns", column)]).unwrap();
+            writer.enqueue(batch, None, false, || {}).await.unwrap();
+            writer.flush().await.unwrap();
+            interrupter.interrupt();
+            let finished = tokio::time::timeout(Duration::from_secs(5), writer.finish())
+                .await
+                .unwrap();
+            assert_eq!(
+                finished.unwrap_err().to_string(),
+                interrupted_error().to_string()
+            );
+            let outcome = tokio::time::timeout(Duration::from_secs(5), recorded.recv())
+                .await
+                .unwrap();
+            assert_eq!(outcome, Some(expected), "reset_on_interrupt {reset}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn tiny_batches_no_hang() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -903,6 +1059,7 @@ mod tests {
             schema,
             connection.scope().token(),
             Interrupter::new(),
+            false,
         );
         for i in 0..12_000 {
             let column: ArrayRef = Arc::new(Int64Array::from(vec![i]));

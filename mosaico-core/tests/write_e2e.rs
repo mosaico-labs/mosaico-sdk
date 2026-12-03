@@ -12,13 +12,14 @@ const ROW_BYTES: usize = 4 << 20;
 const ROWS_PER_BATCH: usize = 8;
 const BATCHES: usize = 12;
 
-async fn client() -> Option<MosaicoClient> {
-    let port = std::env::var("MOSAICO_PORT").ok()?.parse().ok()?;
-    Some(
-        MosaicoClient::connect(ConnectOptions::new("localhost", port))
-            .await
-            .expect("mosaicod reachable on MOSAICO_PORT"),
-    )
+async fn client() -> MosaicoClient {
+    let port = std::env::var("MOSAICO_PORT")
+        .expect("MOSAICO_PORT is not set: e2e tests need mosaicod")
+        .parse()
+        .expect("MOSAICO_PORT is not a port number");
+    MosaicoClient::connect(ConnectOptions::new("localhost", port))
+        .await
+        .expect("mosaicod reachable on MOSAICO_PORT")
 }
 
 fn unique(prefix: &str) -> String {
@@ -49,10 +50,9 @@ fn batch(index: usize, payload: &[u8]) -> RecordBatch {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
 async fn cancelled_close_finishes_upload() {
-    let Some(client) = client().await else {
-        return;
-    };
+    let client = client().await;
     let sequence = unique("rust_e2e_cancelled_close");
     let mut writer = client
         .sequence_create(&sequence, None, SessionLevelErrorPolicy::Report)
@@ -118,10 +118,9 @@ async fn rows(handler: &mosaico_core::SequenceHandler, topics: &[&str]) -> usize
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
 async fn sequence_reload() {
-    let Some(client) = client().await else {
-        return;
-    };
+    let client = client().await;
     let sequence = unique("rust_e2e_reload");
     let mut writer = client
         .sequence_create(&sequence, None, SessionLevelErrorPolicy::Delete)
@@ -204,10 +203,9 @@ fn ours<'a>(listed: &'a [String], names: &[String]) -> Vec<&'a str> {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
 async fn paged_listing() {
-    let Some(client) = client().await else {
-        return;
-    };
+    let client = client().await;
     let names = create_three(&client, "rust_e2e_paged_listing").await;
     let result = async {
         let mut listed = Vec::new();
@@ -235,10 +233,9 @@ async fn paged_listing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
 async fn created_order_pages() {
-    let Some(client) = client().await else {
-        return;
-    };
+    let client = client().await;
     let names = create_three(&client, "rust_e2e_created_pages").await;
     let result = async {
         let mut listed = Vec::new();
@@ -264,10 +261,9 @@ async fn created_order_pages() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
 async fn iter_matches_list() {
-    let Some(client) = client().await else {
-        return;
-    };
+    let client = client().await;
     let names = create_three(&client, "rust_e2e_iter_sequences").await;
     let result = async {
         let mut by_name = client.iter_sequences(2, SequenceOrder::Name);

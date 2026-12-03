@@ -3,7 +3,6 @@ use std::str::Chars;
 
 use crate::locator::topic_name;
 
-use super::check::Selector;
 use super::filter::{Condition, Operand, Operator, Value};
 
 pub(crate) fn topic_names(condition: &mut Condition) {
@@ -93,26 +92,6 @@ fn class_has_slash(mut chars: Peekable<Chars<'_>>) -> Option<bool> {
     None
 }
 
-pub(crate) fn ne_to_outside(condition: &mut Condition, selector: Option<Selector>) {
-    if condition.op != Operator::Neq {
-        return;
-    }
-    let Operand::One(value) = &condition.operand else {
-        return;
-    };
-    let rewritten = match value {
-        Value::Boolean(_) if selector == Some(Selector::All) => return,
-        Value::Boolean(b) => Condition::eq(!b),
-        Value::Float(v) if v.is_nan() => return,
-        Value::Integer(_) | Value::Float(_) | Value::Text(_) => Condition {
-            op: Operator::Outside,
-            operand: Operand::Pair(value.clone(), value.clone()),
-        },
-        _ => return,
-    };
-    *condition = rewritten;
-}
-
 pub(crate) fn strict_integer(condition: &mut Condition) {
     let Operand::One(Value::Integer(v)) = condition.operand else {
         return;
@@ -145,14 +124,6 @@ pub(crate) fn integral_timestamp(condition: &mut Condition) {
             }
             _ => {}
         },
-        Operand::Pair(min, max) => {
-            if let (Value::Float(a), Value::Float(b)) = (&*min, &*max)
-                && let (Some(a), Some(b)) = (float_integer(*a), float_integer(*b))
-            {
-                *min = Value::Integer(a);
-                *max = Value::Integer(b);
-            }
-        }
         Operand::None => {}
     }
 }
@@ -160,55 +131,6 @@ pub(crate) fn integral_timestamp(condition: &mut Condition) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn outside(value: impl Into<Value> + Clone) -> Condition {
-        Condition::outside(value.clone(), value)
-    }
-
-    #[test]
-    fn ne_to_outside_scalars() {
-        for (value, expected) in [
-            (Condition::neq(9.8), outside(9.8)),
-            (Condition::neq(3), outside(3)),
-            (Condition::neq("base"), outside("base")),
-            (Condition::neq(true), Condition::eq(false)),
-            (Condition::neq(false), Condition::eq(true)),
-        ] {
-            let mut condition = value;
-            ne_to_outside(&mut condition, None);
-            assert_eq!(condition, expected);
-        }
-        for selector in [Selector::At(2), Selector::Any] {
-            let mut flag = Condition::neq(true);
-            ne_to_outside(&mut flag, Some(selector));
-            assert_eq!(flag, Condition::eq(false));
-        }
-        for selector in [Selector::At(2), Selector::Any, Selector::All] {
-            let mut listed = Condition::neq(1.5);
-            ne_to_outside(&mut listed, Some(selector));
-            assert_eq!(listed, outside(1.5));
-            let mut named = Condition::neq("j0");
-            ne_to_outside(&mut named, Some(selector));
-            assert_eq!(named, outside("j0"));
-        }
-    }
-
-    #[test]
-    fn ne_kept() {
-        for (value, selector) in [
-            (Condition::neq(f64::NAN), None),
-            (Condition::neq(f64::NAN), Some(Selector::Any)),
-            (Condition::neq(true), Some(Selector::All)),
-            (Condition::neq(false), Some(Selector::All)),
-            (Condition::neq([1, 2]), None),
-            (Condition::eq(1.0), None),
-            (Condition::ex(true), None),
-        ] {
-            let mut condition = value.clone();
-            ne_to_outside(&mut condition, selector);
-            assert_eq!(format!("{condition:?}"), format!("{value:?}"));
-        }
-    }
 
     #[test]
     fn strict_int() {

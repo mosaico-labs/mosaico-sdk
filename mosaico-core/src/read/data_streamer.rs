@@ -18,6 +18,15 @@ pub struct TopicDataStreamer<T: Ontology> {
     current: Option<Current<T>>,
 }
 
+impl<T: Ontology> std::fmt::Debug for TopicDataStreamer<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TopicDataStreamer")
+            .field("ontology_tag", &T::TAG)
+            .field("batches", &self.batches)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<T: Ontology> TopicDataStreamer<T> {
     pub(crate) fn new(batches: TopicBatchStreamer) -> Result<Self> {
         if !batches.is_finished() {
@@ -44,9 +53,7 @@ impl<T: Ontology> TopicDataStreamer<T> {
                 }
             }
         }
-        let Some(current) = self.current.as_mut() else {
-            return Ok(None);
-        };
+        let current = (self.current.as_mut()).expect("the loop leaves a batch with rows");
         let row = current.row;
         current.row += 1;
         Ok(Some(Message {

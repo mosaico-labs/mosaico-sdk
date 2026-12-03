@@ -67,6 +67,15 @@ pub struct TopicWriter {
     topic: Arc<TopicState>,
 }
 
+impl std::fmt::Debug for TopicWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TopicWriter")
+            .field("name", &self.name())
+            .field("status", &self.status())
+            .finish_non_exhaustive()
+    }
+}
+
 impl TopicWriter {
     pub(super) fn new(topic: Arc<TopicState>) -> Self {
         Self { topic }
@@ -74,6 +83,17 @@ impl TopicWriter {
 
     pub fn name(&self) -> &str {
         &self.topic.reporter.name
+    }
+
+    pub fn ontology_tag(&self) -> &str {
+        &self.topic.ontology_tag
+    }
+
+    pub fn is_active(&self) -> bool {
+        !matches!(
+            self.status(),
+            TopicWriterStatus::Finalized | TopicWriterStatus::FinalizedWithError
+        )
     }
 
     pub fn dropped_record_count(&self) -> u64 {
@@ -212,8 +232,10 @@ impl TopicWriter {
             match batch {
                 Ok(batch) => self.push_batch(batch).await?,
                 Err(e) => {
-                    let error =
-                        Error::new(ErrorKind::InvalidArgument, "cannot read batch").with_source(e);
+                    let kind = (&e as &(dyn std::error::Error + 'static))
+                        .downcast_ref::<Error>()
+                        .map_or(ErrorKind::Stream, Error::kind);
+                    let error = Error::new(kind, "cannot read batch").with_source(e);
                     return Err(self.reject(error).await);
                 }
             }
@@ -258,6 +280,10 @@ impl Reporter {
 
     pub(crate) fn locator(&self) -> &str {
         &self.locator
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
     }
 
     pub(crate) async fn record_dropped(&self, count: u64, largest: usize, at_push: bool) {
@@ -561,17 +587,19 @@ impl TopicState {
     }
 
     async fn push_batch(&self, slot: &mut Slot, batch: RecordBatch) -> Result<()> {
-        self.send_rows(slot, false).await?;
+        if slot.writer.interrupted() {
+            return Err(interrupted_error());
+        }
+        let conversion = slot.writer.accept(&batch)?;
         let range = timestamp_range(&batch)?;
-        let batch = slot.writer.conform(batch).await?;
-        let Some((first, last)) = range else {
+        if let Some((first, _)) = range {
+            self.admit(slot, first)?;
+        }
+        self.send_rows(slot, false).await?;
+        let Some((_, last)) = range else {
             return Ok(());
         };
-        check_follows(
-            &self.reporter.name,
-            self.last_timestamp.load(Ordering::Relaxed),
-            first,
-        )?;
+        let batch = slot.writer.convert(batch, conversion).await?;
         slot.writer
             .enqueue(batch, None, false, || {
                 self.last_timestamp.store(last, Ordering::Relaxed)
@@ -609,7 +637,7 @@ impl TopicState {
         };
         value.check()?;
         let size = value.size();
-        if !self.fits(slot.writer.record_limit(), size).await {
+        if !self.fits(size).await {
             return Ok(false);
         }
         let rows = self.switch_rows(slot, fresh).await?;
@@ -621,14 +649,14 @@ impl TopicState {
     }
 
     async fn push_row(&self, slot: &mut Slot, row: RecordBatch) -> Result<bool> {
-        if row.num_rows() != 1 {
-            return Err(Error::invalid_argument(format!(
-                "expected one record, got {} rows",
-                row.num_rows()
-            )));
-        }
-        let (timestamp_ns, _) = timestamp_range(&row)?
-            .ok_or_else(|| Error::invalid_argument("expected one record, got 0 rows"))?;
+        let (timestamp_ns, _) = match (row.num_rows(), timestamp_range(&row)?) {
+            (1, Some(range)) => range,
+            (rows, _) => {
+                return Err(Error::invalid_argument(format!(
+                    "expected one record, got {rows} rows"
+                )));
+            }
+        };
         self.admit(slot, timestamp_ns)?;
         let schema = row.schema();
         let reuse = slot.rows.as_mut().is_some_and(|rows| {
@@ -644,7 +672,7 @@ impl TopicState {
         };
         slot.writer.check_nulls(&row)?;
         let size = estimate(&row);
-        if !self.fits(slot.writer.record_limit(), size).await {
+        if !self.fits(size).await {
             return Ok(false);
         }
         let rows = self.switch_rows(slot, fresh).await?;
@@ -682,7 +710,7 @@ impl TopicState {
                 .ok_or_else(other_buffer)?
                 .check(values)?,
         };
-        if !self.fits(slot.writer.record_limit(), size).await {
+        if !self.fits(size).await {
             return Ok(false);
         }
         let fresh = fresh.map(|buffer| Box::new(buffer) as Box<dyn Rows>);
@@ -705,8 +733,8 @@ impl TopicState {
         )
     }
 
-    async fn fits(&self, limit: usize, size: usize) -> bool {
-        if size <= limit {
+    async fn fits(&self, size: usize) -> bool {
+        if size <= self.reporter.limit {
             return true;
         }
         self.reporter.record_dropped(1, size, true).await;
@@ -755,11 +783,21 @@ impl TopicState {
             return Ok(());
         };
         let (since, urgent) = (chunk.since, chunk.urgent);
-        let batch = slot.writer.conform(chunk.batch.clone()).await?;
+        let batch = match slot.writer.conform(chunk.batch.clone()).await {
+            Ok(batch) => batch,
+            Err(error) => {
+                slot.ready = None;
+                return Err(error);
+            }
+        };
         let ready = &mut slot.ready;
         slot.writer
             .enqueue(batch, since, urgent, || *ready = None)
             .await
+    }
+
+    pub(super) async fn report(&self, reason: &str) {
+        self.reporter.report(reason).await;
     }
 
     pub(super) async fn close(&self, close: Close<'_>) -> Result<()> {
@@ -872,6 +910,44 @@ fn check_follows(topic: &str, previous: i64, first: i64) -> Result<()> {
 }
 
 #[cfg(test)]
+impl TopicState {
+    pub(crate) fn offline(name: &str, failed: Option<bool>) -> Arc<Self> {
+        let connection = Connection::offline(1 << 20);
+        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            TIMESTAMP_COLUMN,
+            arrow_schema::DataType::Int64,
+            false,
+        )]));
+        let reporter = Arc::new(Reporter::new(
+            name.to_owned(),
+            format!("run{name}"),
+            connection.clone(),
+        ));
+        let writer = BatchWriter::open(
+            &connection,
+            reporter.clone(),
+            String::new(),
+            schema,
+            connection.scope().token(),
+            crate::write::session::Interrupter::new(),
+            false,
+        );
+        let topic = Self::new(
+            "Empty".to_owned(),
+            Format::Default,
+            TopicLevelErrorPolicy::Raise,
+            reporter,
+            writer,
+        );
+        if let Some(end_sent) = failed {
+            let cause = Error::new(ErrorKind::Connection, "broken pipe");
+            let _ = topic.upload_error(cause, end_sent);
+        }
+        Arc::new(topic)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
@@ -883,12 +959,20 @@ mod tests {
     use crate::write::session::Interrupter;
 
     fn offline_writer(on_error: TopicLevelErrorPolicy) -> TopicWriter {
-        let connection = Connection::offline(1 << 20);
         let schema = Arc::new(Schema::new(vec![Field::new(
             TIMESTAMP_COLUMN,
             DataType::Int64,
             false,
         )]));
+        writer_on(Connection::offline(1 << 20), schema, "Empty", on_error)
+    }
+
+    fn writer_on(
+        connection: Connection,
+        schema: Arc<Schema>,
+        tag: &str,
+        on_error: TopicLevelErrorPolicy,
+    ) -> TopicWriter {
         let reporter = Arc::new(Reporter::new(
             "/t".to_owned(),
             "run/t".to_owned(),
@@ -901,15 +985,19 @@ mod tests {
             schema,
             connection.scope().token(),
             Interrupter::new(),
+            false,
         );
-        let topic = TopicState::new(
-            "Empty".to_owned(),
-            Format::Default,
-            on_error,
-            reporter,
-            writer,
-        );
+        let topic = TopicState::new(tag.to_owned(), Format::Default, on_error, reporter, writer);
         TopicWriter::new(Arc::new(topic))
+    }
+
+    #[tokio::test]
+    async fn writer_tag_and_activity() {
+        let writer = offline_writer(TopicLevelErrorPolicy::Raise);
+        assert_eq!(writer.ontology_tag(), "Empty");
+        assert!(writer.is_active());
+        writer.topic.close(Close::Discard("closed")).await.unwrap();
+        assert!(!writer.is_active());
     }
 
     #[tokio::test]
@@ -959,12 +1047,19 @@ mod tests {
             "camera unplugged",
         ))]);
         let error = writer.push_stream(failing).await.unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidArgument);
+        assert_eq!(error.kind(), ErrorKind::Stream);
         assert_eq!(writer.status(), TopicWriterStatus::Raised);
         assert_eq!(
             writer.last_error().as_deref(),
             Some("cannot read batch: camera unplugged")
         );
+        let lost = futures::stream::iter([Err::<RecordBatch, _>(Error::new(
+            ErrorKind::Connection,
+            "connection reset",
+        ))]);
+        let error = writer.push_stream(lost).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Connection);
+        assert_eq!(error.to_string(), "cannot read batch: connection reset");
     }
 
     async fn wait_for_the_upload_to_fail(writer: &TopicWriter) {
@@ -1357,5 +1452,79 @@ mod tests {
                 .unwrap();
         assert!(writer.push_row(row).await.is_err());
         assert_eq!(writer.dropped_record_count(), 0);
+    }
+
+    struct Reading(Option<i64>);
+
+    #[derive(Default)]
+    struct ReadingBuilder(Vec<Option<i64>>);
+
+    impl RecordBuilder<Reading> for ReadingBuilder {
+        fn append(&mut self, value: &Reading) {
+            self.0.push(value.0);
+        }
+
+        fn finish(&mut self) -> Vec<ArrayRef> {
+            vec![Arc::new(Int64Array::from(std::mem::take(&mut self.0)))]
+        }
+    }
+
+    impl Ontology for Reading {
+        const TAG: &'static str = "Reading";
+        type Columns = ();
+        type View<'a> = ();
+
+        fn columns(_: &RecordBatch) -> Result<()> {
+            Ok(())
+        }
+
+        fn view(_: &(), _: usize) {}
+
+        fn from_view(_: &()) -> Result<Self> {
+            Ok(Self(None))
+        }
+    }
+
+    impl Encode for Reading {
+        const FORMAT: Format = Format::Default;
+        type Builder = ReadingBuilder;
+
+        fn fields() -> Fields {
+            Fields::from(vec![Field::new("value", DataType::Int64, true)])
+        }
+
+        fn size(&self) -> usize {
+            8
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_shape_checked_first() {
+        let writer = offline_writer(TopicLevelErrorPolicy::Raise);
+        let schema = Arc::new(Schema::new(vec![Field::new("t", DataType::Int64, false)]));
+        let values = Arc::new(Int64Array::from(vec![2, 1]));
+        let batch = RecordBatch::try_new(schema, vec![values]).unwrap();
+        let error = writer.push_batch(batch).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Schema);
+        assert!(error.to_string().starts_with("column 't'"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn refused_chunk_dropped() {
+        let (connection, _mock) =
+            crate::mock::serve_stalled(|_, _| crate::mock::Reply::Bodies(Vec::new())).await;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(TIMESTAMP_COLUMN, DataType::Int64, false),
+            Field::new("value", DataType::Int64, false),
+        ]));
+        let writer = writer_on(connection, schema, "Reading", TopicLevelErrorPolicy::Raise);
+        writer
+            .set_flush_policy(FlushPolicy::default().max_rows(1))
+            .await
+            .unwrap();
+        let error = writer.push(1, &Reading(None)).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Schema);
+        writer.push(2, &Reading(Some(2))).await.unwrap();
+        writer.push(3, &Reading(Some(3))).await.unwrap();
     }
 }

@@ -334,6 +334,12 @@ impl Drop for Lease {
 
 impl Connection {
     pub(crate) async fn connect(options: ConnectOptions) -> Result<Self> {
+        if options.connect_timeout.is_zero() {
+            return Err(Error::new(
+                ErrorKind::InvalidArgument,
+                "connect_timeout must be above zero",
+            ));
+        }
         let api_key = ApiKey::new(options.api_key.as_deref())?;
         let fixed_window = check_read_window(options.read_window_size)?;
         let max_streams = check_max_streams(options.max_streams_per_connection)?;
@@ -502,6 +508,10 @@ impl Connection {
 
     pub(crate) fn write_options(&self) -> &IpcWriteOptions {
         &self.write_options
+    }
+
+    pub(crate) fn address(&self) -> String {
+        self.readers.endpoint.uri().to_string()
     }
 
     pub(crate) fn scope(&self) -> &Scope {
@@ -1123,6 +1133,13 @@ mod tests {
             connection.readers.min_window.get(),
             Some(&MID_STREAM_WINDOW)
         );
+    }
+
+    #[tokio::test]
+    async fn zero_timeout_refused() {
+        let options = ConnectOptions::new("127.0.0.1", 1).connect_timeout(Duration::ZERO);
+        let error = Connection::connect(options).await.err().unwrap();
+        assert_eq!(error.kind(), ErrorKind::InvalidArgument, "{error}");
     }
 
     #[test]

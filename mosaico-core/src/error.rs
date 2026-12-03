@@ -27,7 +27,21 @@ pub struct Error {
     kind: ErrorKind,
     message: String,
     source: Option<Box<dyn StdError + Send + Sync>>,
-    left_open: bool,
+    left_open: LeftOpen,
+    remains: Remains,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftOpen {
+    No,
+    Yes,
+    Maybe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Remains {
+    Session,
+    Sequence,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -38,7 +52,8 @@ impl Error {
             kind,
             message: message.into(),
             source: None,
-            left_open: false,
+            left_open: LeftOpen::No,
+            remains: Remains::Session,
         }
     }
 
@@ -52,24 +67,43 @@ impl Error {
     }
 
     pub(crate) fn session_left_open(mut self) -> Self {
-        self.left_open = true;
+        self.left_open = match self.kind {
+            ErrorKind::NotFound => LeftOpen::No,
+            kind if may_have_reached(kind) => LeftOpen::Maybe,
+            _ => LeftOpen::Yes,
+        };
         self
+    }
+
+    pub(crate) fn sequence_left_open(self) -> Self {
+        Self {
+            remains: Remains::Sequence,
+            ..self.session_left_open()
+        }
     }
 
     pub(crate) fn left_open_by(mut self, abort: &Error) -> Self {
         let text = self.to_string();
-        let stays = if abort.kind == ErrorKind::Closed {
-            "may stay open"
+        let reached = may_have_reached(abort.kind);
+        let left_open = if reached {
+            LeftOpen::Maybe
         } else {
-            "stays open"
+            LeftOpen::Yes
         };
-        let abort = abort.to_string();
-        self.message = if abort == text {
-            format!("{text}; the session {stays} on the server")
+        let stays = match (abort.remains, reached) {
+            (Remains::Session, true) => "the session may stay open",
+            (Remains::Session, false) => "the session stays open",
+            (Remains::Sequence, true) => "the sequence may stay",
+            (Remains::Sequence, false) => "the sequence stays",
+        };
+        let abort_text = abort.to_string();
+        self.message = if abort_text == text {
+            format!("{text}; {stays} on the server")
         } else {
-            format!("{text}; the session {stays} on the server: {abort}")
+            format!("{text}; {stays} on the server: {abort_text}")
         };
-        self.left_open = true;
+        self.left_open = left_open;
+        self.remains = abort.remains;
         self
     }
 
@@ -86,6 +120,22 @@ impl Error {
         if self.kind != ErrorKind::Closed && !self.message.starts_with(&label) {
             self.message.insert_str(0, &label);
         }
+        self
+    }
+
+    pub(crate) fn unanswered(self, remains_sequence: bool) -> Self {
+        if !may_have_reached(self.kind) {
+            return self;
+        }
+        let left = match remains_sequence {
+            true => self.duplicate().sequence_left_open(),
+            false => self.duplicate().session_left_open(),
+        };
+        self.left_open_by(&left)
+    }
+
+    pub(crate) fn prefixed(mut self, prefix: &str) -> Self {
+        self.message = format!("{prefix}: {}", self.message);
         self
     }
 
@@ -106,7 +156,11 @@ impl Error {
     }
 
     pub fn left_open(&self) -> bool {
-        self.left_open
+        self.left_open != LeftOpen::No
+    }
+
+    pub fn left_open_uncertain(&self) -> bool {
+        self.left_open == LeftOpen::Maybe
     }
 }
 
@@ -134,15 +188,14 @@ impl StdError for Error {
 impl From<Status> for Error {
     fn from(status: Status) -> Self {
         let kind = match status.code() {
+            _ if status.source().is_some() => ErrorKind::Connection,
             Code::Unavailable => ErrorKind::Connection,
-            Code::Unknown if status.source().is_some() => ErrorKind::Connection,
             Code::NotFound => ErrorKind::NotFound,
             Code::AlreadyExists => ErrorKind::AlreadyExists,
             Code::InvalidArgument => ErrorKind::InvalidArgument,
             Code::Unauthenticated => ErrorKind::Unauthenticated,
             Code::PermissionDenied => ErrorKind::PermissionDenied,
             Code::FailedPrecondition => ErrorKind::FailedPrecondition,
-            Code::Cancelled if status.source().is_some() => ErrorKind::Connection,
             Code::Cancelled => ErrorKind::Cancelled,
             _ => ErrorKind::Server,
         };
@@ -157,6 +210,10 @@ impl From<FlightError> for Error {
             other => Error::new(ErrorKind::Stream, other.to_string()).with_source(other),
         }
     }
+}
+
+fn may_have_reached(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::Closed | ErrorKind::Connection)
 }
 
 fn status_text(status: &Status) -> String {
@@ -174,5 +231,45 @@ fn root_cause(mut error: &(dyn StdError + 'static)) -> String {
     match error.downcast_ref::<Status>() {
         Some(status) => status_text(status),
         None => error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn with_source(mut status: Status) -> Status {
+        status.set_source(Arc::new(std::io::Error::other("stream reset")));
+        status
+    }
+
+    #[test]
+    fn transport_status_is_connection() {
+        for status in [
+            Status::internal("h2 protocol error"),
+            Status::resource_exhausted("h2 protocol error"),
+            Status::permission_denied("h2 protocol error"),
+            Status::unknown("io"),
+            Status::cancelled("timeout"),
+        ] {
+            let error = Error::from(with_source(status));
+            assert_eq!(error.kind(), ErrorKind::Connection);
+        }
+    }
+
+    #[test]
+    fn server_status_kinds() {
+        let cases = [
+            (Status::internal("x"), ErrorKind::Server),
+            (Status::permission_denied("x"), ErrorKind::PermissionDenied),
+            (Status::resource_exhausted("x"), ErrorKind::Server),
+            (Status::cancelled("x"), ErrorKind::Cancelled),
+            (Status::unavailable("x"), ErrorKind::Connection),
+        ];
+        for (status, kind) in cases {
+            assert_eq!(Error::from(status).kind(), kind);
+        }
     }
 }

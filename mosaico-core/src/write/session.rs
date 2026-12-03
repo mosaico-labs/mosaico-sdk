@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::comm::action::ActionKind;
@@ -16,7 +16,8 @@ use crate::write::topic::TopicState;
 pub struct Interrupter(Arc<AtomicBool>);
 
 impl Interrupter {
-    pub(crate) fn new() -> Self {
+    #[doc(hidden)]
+    pub fn new() -> Self {
         Self(Arc::default())
     }
 
@@ -61,7 +62,7 @@ pub(crate) struct Session {
     uuid: String,
     policy: SessionLevelErrorPolicy,
     owns_sequence: bool,
-    has_topics: AtomicBool,
+    unconfirmed: Mutex<Vec<String>>,
     interrupter: Interrupter,
 }
 
@@ -79,7 +80,14 @@ impl Session {
         };
         connection
             .action_empty(ActionKind::SequenceCreate, &request)
-            .await?;
+            .await
+            .map_err(|error| match error.kind() {
+                ErrorKind::AlreadyExists => Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!("sequence '{sequence}' already exists"),
+                ),
+                _ => error.unanswered(true),
+            })?;
         match Self::open(connection, sequence.clone(), policy, true).await {
             Ok(session) => Ok(session),
             Err(error) => {
@@ -89,7 +97,8 @@ impl Session {
                     .await
                 {
                     Ok(()) => Err(error),
-                    Err(cleanup) => Err(error.left_open_by(&cleanup)),
+                    Err(cleanup) if cleanup.kind() == ErrorKind::NotFound => Err(error),
+                    Err(cleanup) => Err(error.left_open_by(&cleanup.sequence_left_open())),
                 }
             }
         }
@@ -101,7 +110,9 @@ impl Session {
         policy: SessionLevelErrorPolicy,
     ) -> Result<Self> {
         let sequence = sequence_name(sequence)?.to_owned();
-        Self::open(connection, sequence, policy, false).await
+        Self::open(connection, sequence, policy, false)
+            .await
+            .map_err(|error| error.unanswered(false))
     }
 
     async fn open(
@@ -118,13 +129,13 @@ impl Session {
             .await?;
         Ok(Self {
             connection: connection.clone(),
-            scope: connection.scope().child(),
+            scope: connection.scope().child("sequence writer"),
             sequence,
             locator: created.locator,
             uuid: created.uuid,
             policy,
             owns_sequence,
-            has_topics: AtomicBool::new(false),
+            unconfirmed: Mutex::default(),
             interrupter: Interrupter::new(),
         })
     }
@@ -164,19 +175,38 @@ impl Session {
             ontology_tag: ontology_tag.to_owned(),
             user_metadata: metadata.map(UserMetadata::to_wire).unwrap_or_default(),
         };
+        self.unconfirmed().push(locator.clone());
         let created: proto::responses::ResourceUuid = self
             .connection
             .action(ActionKind::TopicCreate, &request)
-            .await?;
-        self.has_topics.store(true, Ordering::Relaxed);
+            .await
+            .map_err(|error| match error.kind() {
+                ErrorKind::AlreadyExists => Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!("topic '{locator}' already exists"),
+                ),
+                _ => error.in_topic(&locator),
+            })?;
+        self.unconfirmed()
+            .retain(|unconfirmed| *unconfirmed != locator);
         Ok(CreatedTopic {
             locator,
             uuid: created.uuid,
         })
     }
 
+    fn unconfirmed(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.unconfirmed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn token(&self) -> Arc<Token> {
         self.scope.token()
+    }
+
+    pub(super) fn cancel_uploads(&self) {
+        self.scope.close();
     }
 
     pub(super) async fn abort(self, reason: &str, topics: &[Arc<TopicState>]) -> Result<()> {
@@ -194,13 +224,15 @@ impl Session {
                         message,
                     )
                     .await;
-                let closed = if self.has_topics.load(Ordering::Relaxed) {
+                let closed = if !topics.is_empty() {
                     self.finalize(topics).await
                 } else {
                     self.delete().await
                 };
                 match closed {
-                    Ok(()) => reported,
+                    Ok(()) => reported.map_err(|error| {
+                        error.prefixed("the session was closed, but its error was not reported")
+                    }),
                     Err(error) => Err(error.session_left_open()),
                 }
             }
@@ -216,7 +248,11 @@ impl Session {
                     .connection
                     .action_empty(ActionKind::SequenceDelete, &request)
                     .await;
-                removed.or_else(|error| deleted.and(Err(error)))
+                match (removed, deleted) {
+                    (Ok(()), _) => Ok(()),
+                    (Err(_), Err(session)) if session.left_open() => Err(session),
+                    (Err(error), _) => Err(error.sequence_left_open()),
+                }
             }
         }
     }
@@ -229,6 +265,7 @@ impl Session {
                 Some((topic.locator(), error, end_sent))
             })
             .collect();
+        let mut unconfirmed = self.unconfirmed().clone();
         let mut kept = topics.len();
         let mut waits = 0;
         loop {
@@ -236,8 +273,14 @@ impl Session {
                 Ok(()) => return Ok(()),
                 Err(error) => error,
             };
-            let index = match refused_topic(&refusal, &self.locator, &failed) {
+            let index = match refused_topic(&refusal, &self.locator, &failed, &unconfirmed) {
                 Refusal::Finalized => return Ok(()),
+                Refusal::Unconfirmed(index) => {
+                    let locator = unconfirmed.swap_remove(index);
+                    self.delete_refused(&refusal, &locator, "its creation was not confirmed")
+                        .await?;
+                    continue;
+                }
                 Refusal::Empty(index) => index,
                 Refusal::Uploading(index) if !failed[index].2 => index,
                 Refusal::Uploading(_) if waits < FINALIZE_WAITS => {
@@ -248,33 +291,39 @@ impl Session {
                 Refusal::Uploading(_) | Refusal::Other => return Err(refusal),
             };
             let (locator, cause, _) = failed.swap_remove(index);
-            let request = proto::requests::ResourceLocator {
-                locator: locator.to_owned(),
-            };
-            if let Err(denied) = self
-                .connection
-                .action_empty(ActionKind::TopicDelete, &request)
-                .await
-            {
-                return Err(Error::new(
-                    refusal.kind(),
-                    format!("{refusal}; topic '{locator}' could not be deleted: {denied}"),
-                ));
-            }
-            let message = format!("topic '{locator}' was deleted: {cause}");
-            let _ = self
-                .connection
-                .notify_error(
-                    ActionKind::SequenceNotificationCreate,
-                    &self.sequence,
-                    message,
-                )
-                .await;
+            self.delete_refused(&refusal, locator, &cause.to_string())
+                .await?;
             kept -= 1;
             if kept == 0 {
                 return self.delete().await;
             }
         }
+    }
+
+    async fn delete_refused(&self, refusal: &Error, locator: &str, cause: &str) -> Result<()> {
+        let request = proto::requests::ResourceLocator {
+            locator: locator.to_owned(),
+        };
+        if let Err(denied) = self
+            .connection
+            .action_empty(ActionKind::TopicDelete, &request)
+            .await
+        {
+            return Err(Error::new(
+                refusal.kind(),
+                format!("{refusal}; topic '{locator}' could not be deleted: {denied}"),
+            ));
+        }
+        let message = format!("topic '{locator}' was deleted: {cause}");
+        let _ = self
+            .connection
+            .notify_error(
+                ActionKind::SequenceNotificationCreate,
+                &self.sequence,
+                message,
+            )
+            .await;
+        Ok(())
     }
 
     async fn delete(&self) -> Result<()> {
@@ -299,12 +348,18 @@ impl Session {
 #[derive(Debug, PartialEq, Eq)]
 enum Refusal {
     Finalized,
+    Unconfirmed(usize),
     Empty(usize),
     Uploading(usize),
     Other,
 }
 
-fn refused_topic(refusal: &Error, session: &str, failed: &[(&str, Error, bool)]) -> Refusal {
+fn refused_topic(
+    refusal: &Error,
+    session: &str,
+    failed: &[(&str, Error, bool)],
+    unconfirmed: &[String],
+) -> Refusal {
     if refusal.kind() != ErrorKind::FailedPrecondition {
         return Refusal::Other;
     }
@@ -320,22 +375,30 @@ fn refused_topic(refusal: &Error, session: &str, failed: &[(&str, Error, bool)])
             return Refusal::Uploading(index);
         }
     }
-    Refusal::Other
+    let empty =
+        |locator: &String| text.contains(&format!("DoPut not called for topic `{locator}`"));
+    match unconfirmed.iter().position(empty) {
+        Some(index) => Refusal::Unconfirmed(index),
+        None => Refusal::Other,
+    }
 }
 
 #[cfg(test)]
 impl Session {
     pub(crate) fn offline(policy: SessionLevelErrorPolicy) -> Self {
-        let connection = Connection::offline(1 << 20);
+        Self::offline_on(policy, Connection::offline(1 << 20))
+    }
+
+    pub(crate) fn offline_on(policy: SessionLevelErrorPolicy, connection: Connection) -> Self {
         Self {
-            scope: connection.scope().child(),
+            scope: connection.scope().child("sequence writer"),
             connection,
             sequence: "run".to_owned(),
             locator: "run:1".to_owned(),
             uuid: String::new(),
             policy,
             owns_sequence: true,
-            has_topics: AtomicBool::new(false),
+            unconfirmed: Mutex::default(),
             interrupter: Interrupter::new(),
         }
     }
@@ -374,18 +437,21 @@ mod tests {
             )
         };
         let named = refusal(ErrorKind::FailedPrecondition, "run/imu2");
-        assert_eq!(refused_topic(&named, "run:1", &failed), Refusal::Empty(1));
+        assert_eq!(
+            refused_topic(&named, "run:1", &failed, &[]),
+            Refusal::Empty(1)
+        );
         let other = refusal(ErrorKind::FailedPrecondition, "run/camera");
-        assert_eq!(refused_topic(&other, "run:1", &failed), Refusal::Other);
+        assert_eq!(refused_topic(&other, "run:1", &failed, &[]), Refusal::Other);
         let lost = refusal(ErrorKind::Connection, "run/imu");
-        assert_eq!(refused_topic(&lost, "run:1", &failed), Refusal::Other);
-        assert_eq!(refused_topic(&named, "run:1", &[]), Refusal::Other);
+        assert_eq!(refused_topic(&lost, "run:1", &failed, &[]), Refusal::Other);
+        assert_eq!(refused_topic(&named, "run:1", &[], &[]), Refusal::Other);
         let uploading = Error::new(
             ErrorKind::FailedPrecondition,
             "Topic `run/imu` is already uploading data. (FailedPrecondition)",
         );
         assert_eq!(
-            refused_topic(&uploading, "run:1", &failed),
+            refused_topic(&uploading, "run:1", &failed, &[]),
             Refusal::Uploading(0)
         );
         let finalized = Error::new(
@@ -393,36 +459,425 @@ mod tests {
             "Session `run:1` already finalized. (FailedPrecondition)",
         );
         assert_eq!(
-            refused_topic(&finalized, "run:1", &failed),
+            refused_topic(&finalized, "run:1", &failed, &[]),
             Refusal::Finalized
         );
-        assert_eq!(refused_topic(&finalized, "run:2", &failed), Refusal::Other);
+        assert_eq!(
+            refused_topic(&finalized, "run:2", &failed, &[]),
+            Refusal::Other
+        );
+    }
+
+    fn finalize_replies(
+        replies: Vec<tonic::Status>,
+    ) -> impl Fn(&str, &[u8]) -> crate::mock::Reply + Send + Sync + 'static {
+        let replies = std::sync::Mutex::new(std::collections::VecDeque::from(replies));
+        move |action, _| match action {
+            "session_finalize" => match replies.lock().unwrap().pop_front() {
+                Some(status) => crate::mock::Reply::Refuse(status),
+                None => crate::mock::Reply::Bodies(Vec::new()),
+            },
+            _ => crate::mock::Reply::Bodies(Vec::new()),
+        }
+    }
+
+    fn uploading(locator: &str) -> tonic::Status {
+        tonic::Status::failed_precondition(format!("Topic `{locator}` is already uploading data."))
+    }
+
+    #[tokio::test]
+    async fn finalize_deletes_failed_topic() {
+        let empty = "DoPut not called for topic `run/a`. At least one with an empty batch is required to finalize the topic.";
+        for (names, last) in [
+            (vec!["/a", "/b"], "session_finalize"),
+            (vec!["/a"], "session_delete"),
+        ] {
+            let (connection, mock) =
+                crate::mock::serve(finalize_replies(vec![tonic::Status::failed_precondition(
+                    empty,
+                )]))
+                .await;
+            let topics: Vec<_> = names
+                .iter()
+                .map(|name| TopicState::offline(name, (*name == "/a").then_some(false)))
+                .collect();
+            let session = Session::offline_on(SessionLevelErrorPolicy::Report, connection);
+            session.finalize(&topics).await.unwrap();
+            let expected = [
+                "session_finalize",
+                "topic_delete",
+                "sequence_notification_create",
+                last,
+            ];
+            assert_eq!(mock.actions(), expected, "{names:?}");
+            let deleted =
+                <proto::requests::ResourceLocator as prost::Message>::decode(&*mock.calls()[1].1)
+                    .unwrap();
+            assert_eq!(deleted.locator, "run/a");
+        }
+    }
+
+    #[tokio::test]
+    async fn unanswered_open_left_open() {
+        let (connection, _mock) = crate::mock::serve(|_, _| {
+            crate::mock::Reply::Refuse(tonic::Status::unavailable("reset"))
+        })
+        .await;
+        let policy = SessionLevelErrorPolicy::Report;
+        let created = Session::create(&connection, "run", None, policy)
+            .await
+            .err()
+            .unwrap();
+        assert!(created.left_open_uncertain());
+        assert!(
+            created
+                .to_string()
+                .contains("the sequence may stay on the server")
+        );
+        let updated = Session::update(&connection, "run", policy)
+            .await
+            .err()
+            .unwrap();
+        assert!(updated.left_open_uncertain());
+        assert!(
+            updated
+                .to_string()
+                .contains("the session may stay open on the server")
+        );
+        let (refused, _mock) = crate::mock::serve(|_, _| {
+            crate::mock::Reply::Refuse(tonic::Status::not_found("no sequence"))
+        })
+        .await;
+        let missing = Session::update(&refused, "run", policy)
+            .await
+            .err()
+            .unwrap();
+        assert!(!missing.left_open());
+    }
+
+    #[tokio::test]
+    async fn unconfirmed_topic_deleted() {
+        let refusals = std::sync::Mutex::new(vec![tonic::Status::failed_precondition(
+            "DoPut not called for topic `run/lost`. At least one with an empty batch is required to finalize the topic.",
+        )]);
+        let (connection, mock) = crate::mock::serve(move |action, _| match action {
+            "topic_create" => crate::mock::Reply::Refuse(tonic::Status::unavailable("reset")),
+            "session_finalize" => match refusals.lock().unwrap().pop() {
+                Some(status) => crate::mock::Reply::Refuse(status),
+                None => crate::mock::Reply::Bodies(Vec::new()),
+            },
+            _ => crate::mock::Reply::Bodies(Vec::new()),
+        })
+        .await;
+        let session = Session::offline_on(SessionLevelErrorPolicy::Report, connection);
+        let lost = session
+            .create_topic("/lost", "IMU", Format::Default, None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(lost.kind(), ErrorKind::Connection);
+        session.finalize(&[]).await.unwrap();
+        let expected = [
+            "topic_create",
+            "session_finalize",
+            "topic_delete",
+            "sequence_notification_create",
+            "session_finalize",
+        ];
+        assert_eq!(mock.actions(), expected);
+    }
+
+    #[tokio::test]
+    async fn finalize_waits_sent_end() {
+        let (connection, mock) = crate::mock::serve(finalize_replies(vec![
+            uploading("run/a"),
+            uploading("run/a"),
+        ]))
+        .await;
+        let topics = [TopicState::offline("/a", Some(true))];
+        let session = Session::offline_on(SessionLevelErrorPolicy::Report, connection);
+        let started = std::time::Instant::now();
+        session.finalize(&topics).await.unwrap();
+        assert!(started.elapsed() >= 2 * FINALIZE_WAIT);
+        assert_eq!(mock.actions(), ["session_finalize"; 3]);
+    }
+
+    #[tokio::test]
+    async fn finalize_wait_bounded() {
+        let refusals = vec![uploading("run/a"); FINALIZE_WAITS as usize + 5];
+        let (connection, mock) = crate::mock::serve(finalize_replies(refusals)).await;
+        let topics = [TopicState::offline("/a", Some(true))];
+        let session = Session::offline_on(SessionLevelErrorPolicy::Report, connection);
+        let error = session.finalize(&topics).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::FailedPrecondition);
+        let actions = mock.actions();
+        assert_eq!(actions.len(), FINALIZE_WAITS as usize + 1);
+        assert!(
+            actions.iter().all(|a| a == "session_finalize"),
+            "{actions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn lost_finalize_answer() {
+        let (connection, mock) = crate::mock::serve(finalize_replies(vec![
+            tonic::Status::unavailable("connection reset"),
+            tonic::Status::failed_precondition("Session `run:1` already finalized."),
+        ]))
+        .await;
+        let session = Session::offline_on(SessionLevelErrorPolicy::Report, connection);
+        let topics = [TopicState::offline("/a", None)];
+        let lost = session.finalize(&topics).await.unwrap_err();
+        assert_eq!(lost.kind(), ErrorKind::Connection);
+        session.abort("lost", &topics).await.unwrap();
+        let expected = [
+            "session_finalize",
+            "sequence_notification_create",
+            "session_finalize",
+        ];
+        assert_eq!(mock.actions(), expected);
+    }
+
+    #[tokio::test]
+    async fn unreported_abort_closed() {
+        let (connection, mock) = crate::mock::serve(|action, _| match action {
+            "sequence_notification_create" => {
+                crate::mock::Reply::Refuse(tonic::Status::internal("no notifications"))
+            }
+            _ => crate::mock::Reply::Bodies(Vec::new()),
+        })
+        .await;
+        let session = Session::offline_on(SessionLevelErrorPolicy::Report, connection);
+        let error = session.abort("boom", &[]).await.unwrap_err();
+        assert!(!error.left_open());
+        assert!(
+            error
+                .to_string()
+                .starts_with("the session was closed, but its error was not reported: ")
+        );
+        assert_eq!(
+            mock.actions(),
+            ["sequence_notification_create", "session_delete"]
+        );
     }
 
     #[tokio::test]
     async fn failed_abort_left_open() {
+        let (connection, _) =
+            crate::mock::serve(|_, _| crate::mock::Reply::Refuse(tonic::Status::internal("boom")))
+                .await;
         for policy in [
             SessionLevelErrorPolicy::Report,
             SessionLevelErrorPolicy::Delete,
         ] {
-            let error = offline_session(policy)
+            let error = Session::offline_on(policy, connection.clone())
                 .abort("boom", &[])
                 .await
                 .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Server, "{policy:?}");
             assert!(error.left_open(), "{policy:?}");
+            assert!(!error.left_open_uncertain(), "{policy:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn lost_abort_uncertain() {
+        let (lost, _) = crate::mock::serve(|_, _| {
+            crate::mock::Reply::Refuse(tonic::Status::unavailable("connection reset"))
+        })
+        .await;
+        for policy in [
+            SessionLevelErrorPolicy::Report,
+            SessionLevelErrorPolicy::Delete,
+        ] {
+            for connection in [Connection::offline(1 << 20), lost.clone()] {
+                let error = Session::offline_on(policy, connection)
+                    .abort("boom", &[])
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::Connection, "{policy:?}");
+                assert!(error.left_open(), "{policy:?}");
+                assert!(error.left_open_uncertain(), "{policy:?}: {error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cut_abort_uncertain() {
+        for policy in [
+            SessionLevelErrorPolicy::Report,
+            SessionLevelErrorPolicy::Delete,
+        ] {
+            let (connection, mock) = crate::mock::serve(|_, _| crate::mock::Reply::Hang).await;
+            let session = Session::offline_on(policy, connection.clone());
+            let abort = tokio::spawn(async move { session.abort("boom", &[]).await });
+            for _ in 0..100 {
+                if !mock.actions().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert_eq!(mock.actions().len(), 1, "{policy:?}");
+            connection.close();
+            let error = abort.await.unwrap().unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Closed, "{policy:?}");
+            assert!(error.left_open(), "{policy:?}");
+            assert!(error.left_open_uncertain(), "{policy:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn gone_session_not_left_open() {
+        let (connection, _) =
+            crate::mock::serve(|_, _| crate::mock::Reply::Refuse(tonic::Status::not_found("gone")))
+                .await;
+        for policy in [
+            SessionLevelErrorPolicy::Report,
+            SessionLevelErrorPolicy::Delete,
+        ] {
+            let error = Session::offline_on(policy, connection.clone())
+                .abort("boom", &[])
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::NotFound, "{policy:?}");
+            assert!(!error.left_open(), "{policy:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn sequence_left_after_delete() {
+        for (session, sequence, uncertain) in [
+            (None, tonic::Status::internal("boom"), false),
+            (
+                Some(tonic::Status::not_found("gone")),
+                tonic::Status::internal("boom"),
+                false,
+            ),
+            (None, tonic::Status::unavailable("boom"), true),
+        ] {
+            let (connection, _) = crate::mock::serve(move |action, _| match action {
+                "session_delete" => match &session {
+                    Some(status) => crate::mock::Reply::Refuse(status.clone()),
+                    None => crate::mock::Reply::Bodies(Vec::new()),
+                },
+                _ => crate::mock::Reply::Refuse(sequence.clone()),
+            })
+            .await;
+            let error = Session::offline_on(SessionLevelErrorPolicy::Delete, connection)
+                .abort("boom", &[])
+                .await
+                .unwrap_err();
+            assert!(error.left_open(), "{error}");
+            assert_eq!(error.left_open_uncertain(), uncertain, "{error}");
+            let stays = if uncertain { "may stay" } else { "stays" };
+            let failed =
+                Error::new(ErrorKind::FailedPrecondition, "empty session").left_open_by(&error);
+            assert_eq!(
+                failed.to_string(),
+                format!("empty session; the sequence {stays} on the server: {error}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_cleanup_names_sequence() {
+        let (connection, _) = crate::mock::serve(|action, _| match action {
+            "sequence_create" => crate::mock::Reply::Bodies(Vec::new()),
+            "session_create" => crate::mock::Reply::Refuse(tonic::Status::internal("no session")),
+            _ => crate::mock::Reply::Refuse(tonic::Status::internal("no delete")),
+        })
+        .await;
+        let error = Session::create(&connection, "run", None, SessionLevelErrorPolicy::Report)
+            .await
+            .err()
+            .unwrap();
+        assert!(error.left_open());
+        assert_eq!(
+            error.to_string(),
+            "no session (Internal); the sequence stays on the server: no delete (Internal)"
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_topic_named() {
+        let (connection, _) = crate::mock::serve(|_, _| {
+            crate::mock::Reply::Refuse(tonic::Status::already_exists(
+                " already exists. (AlreadyExists)",
+            ))
+        })
+        .await;
+        let session = Session::offline_on(SessionLevelErrorPolicy::Report, connection);
+        let error = session
+            .create_topic("/imu", "IMU", Format::Default, None)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(error.to_string(), "topic 'run/imu' already exists");
+    }
+
+    #[tokio::test]
+    async fn create_cleanup_gone() {
+        let (connection, _) = crate::mock::serve(|action, _| match action {
+            "sequence_create" => crate::mock::Reply::Bodies(Vec::new()),
+            _ => crate::mock::Reply::Refuse(tonic::Status::not_found("gone")),
+        })
+        .await;
+        let error = Session::create(&connection, "run", None, SessionLevelErrorPolicy::Report)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(!error.left_open());
+        assert!(!error.to_string().contains("stays open"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn duplicate_sequence_named() {
+        let (connection, _) = crate::mock::serve(|_, _| {
+            crate::mock::Reply::Refuse(tonic::Status::already_exists(
+                " already exists. (AlreadyExists)",
+            ))
+        })
+        .await;
+        let error = Session::create(&connection, "run", None, SessionLevelErrorPolicy::Report)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(error.to_string(), "sequence 'run' already exists");
     }
 
     #[test]
     fn left_open_error_message() {
-        let abort = Error::new(ErrorKind::Connection, "connection refused").session_left_open();
+        let abort = Error::new(ErrorKind::Server, "internal error").session_left_open();
         let error = Error::new(ErrorKind::FailedPrecondition, "empty session").left_open_by(&abort);
         assert!(error.left_open());
+        assert!(!error.left_open_uncertain());
         assert_eq!(error.kind(), ErrorKind::FailedPrecondition);
         assert_eq!(
             error.to_string(),
-            "empty session; the session stays open on the server: connection refused"
+            "empty session; the session stays open on the server: internal error"
         );
+        for (cause, text) in [
+            (Error::closed("client"), "client closed"),
+            (
+                Error::new(ErrorKind::Connection, "connection reset"),
+                "connection reset",
+            ),
+        ] {
+            let cut = cause.session_left_open();
+            assert!(cut.left_open() && cut.left_open_uncertain(), "{text}");
+            let maybe =
+                Error::new(ErrorKind::FailedPrecondition, "empty session").left_open_by(&cut);
+            assert!(maybe.left_open() && maybe.left_open_uncertain(), "{text}");
+            assert_eq!(
+                maybe.to_string(),
+                format!("empty session; the session may stay open on the server: {text}")
+            );
+        }
+        let gone = Error::new(ErrorKind::NotFound, "gone").session_left_open();
+        assert!(!gone.left_open() && !gone.left_open_uncertain());
         let same = Error::new(ErrorKind::FailedPrecondition, "empty session").left_open_by(
             &Error::new(ErrorKind::FailedPrecondition, "empty session").session_left_open(),
         );

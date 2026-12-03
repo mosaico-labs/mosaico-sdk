@@ -1,6 +1,6 @@
 use std::fmt;
 use std::ops::{Range, RangeFrom, RangeFull, RangeTo};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::comm::proto;
 use crate::error::{Error, Result};
@@ -20,6 +20,78 @@ impl Timestamp {
     pub const fn as_ns(self) -> i64 {
         self.0
     }
+
+    pub(crate) fn parse_utc(text: &str) -> Option<Self> {
+        let text = [" UTC", "Z", "+00:00"]
+            .iter()
+            .find_map(|zone| text.strip_suffix(zone))
+            .unwrap_or(text);
+        let (date, time) = text.split_once([' ', 'T'])?;
+        let mut date = date.split('-');
+        let year: i64 = digits(date.next()?, 4)?;
+        let month: u32 = digits(date.next()?, 2)?;
+        let day: u32 = digits(date.next()?, 2)?;
+        let (clock, fraction) = match time.split_once('.') {
+            Some((clock, fraction)) => (clock, Some(fraction)),
+            None => (time, None),
+        };
+        let mut clock = clock.split(':');
+        let hour: i64 = digits(clock.next()?, 2)?;
+        let minute: i64 = digits(clock.next()?, 2)?;
+        let second: i64 = match clock.next() {
+            Some(second) => digits(second, 2)?,
+            None if fraction.is_none() => 0,
+            None => return None,
+        };
+        let nanos = match fraction {
+            Some(f) if (1..=9).contains(&f.len()) => {
+                digits::<i64>(f, f.len())? * 10_i64.pow(9 - f.len() as u32)
+            }
+            Some(_) => return None,
+            None => 0,
+        };
+        let valid = date.next().is_none()
+            && clock.next().is_none()
+            && (1..=12).contains(&month)
+            && (1..=days_in_month(year, month)).contains(&day)
+            && hour < 24
+            && minute < 60
+            && second < 60;
+        if !valid {
+            return None;
+        }
+        let seconds =
+            days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second;
+        let ns = i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
+        i64::try_from(ns).ok().map(Self)
+    }
+}
+
+fn digits<T: std::str::FromStr>(text: &str, width: usize) -> Option<T> {
+    if text.len() != width || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let month = i64::from(month);
+    let day_of_year =
+        (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + i64::from(day) - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
 }
 
 impl From<i64> for Timestamp {
@@ -47,6 +119,17 @@ impl TryFrom<SystemTime> for Timestamp {
                 "time outside the i64 nanosecond range (1677-09-21 to 2262-04-11)",
             )
         })
+    }
+}
+
+impl From<Timestamp> for SystemTime {
+    fn from(timestamp: Timestamp) -> Self {
+        let magnitude = Duration::from_nanos(timestamp.0.unsigned_abs());
+        if timestamp.0 >= 0 {
+            UNIX_EPOCH + magnitude
+        } else {
+            UNIX_EPOCH - magnitude
+        }
     }
 }
 
@@ -160,10 +243,56 @@ impl fmt::Display for TimestampRange {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     use crate::error::ErrorKind;
+
+    #[test]
+    fn parse_utc_forms() {
+        let minute = 1_796_046_960_000_000_000;
+        let cases = [
+            ("2026-11-30 13:56 UTC", minute),
+            ("2026-11-30 13:56:07 UTC", minute + 7_000_000_000),
+            ("2026-11-30T13:56:07.25Z", minute + 7_250_000_000),
+            (
+                "2026-11-30 13:56:07.123456789+00:00",
+                minute + 7_123_456_789,
+            ),
+            ("2026-11-30 13:56", minute),
+            ("1969-12-31 23:59:59.5 UTC", -500_000_000),
+            ("2000-02-29 00:00 UTC", 951_782_400_000_000_000),
+        ];
+        for (text, ns) in cases {
+            assert_eq!(
+                Timestamp::parse_utc(text),
+                Some(Timestamp::from_ns(ns)),
+                "{text}"
+            );
+        }
+        for text in [
+            "",
+            "garbage",
+            "2026-13-01 00:00 UTC",
+            "2026-02-30 00:00 UTC",
+            "2026-11-30 24:00 UTC",
+            "2026-11-30 13:56 CET",
+            "2026-11-30 13:56:07.1234567890 UTC",
+            "3000-01-01 00:00 UTC",
+        ] {
+            assert_eq!(Timestamp::parse_utc(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn to_system_time() {
+        for ns in [i64::MIN, -1, 0, 1, 1_796_046_960_123_456_789, i64::MAX] {
+            let time = SystemTime::from(Timestamp::from_ns(ns));
+            assert_eq!(Timestamp::try_from(time).unwrap(), Timestamp::from_ns(ns));
+        }
+        assert_eq!(
+            SystemTime::from(Timestamp::from_ns(-1_500_000_000)),
+            UNIX_EPOCH - Duration::from_millis(1500)
+        );
+    }
 
     fn range(r: impl Into<TimestampRange>) -> TimestampRange {
         r.into()

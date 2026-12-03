@@ -350,7 +350,6 @@ fn after(min: &Value, max: &Value) -> bool {
 
 fn bounds(operand: &Operand) -> Option<(Value, Value)> {
     match operand {
-        Operand::Pair(min, max) => Some((min.clone(), max.clone())),
         Operand::One(value) => {
             let [min, max]: [Value; 2] = elements(value)?.try_into().ok()?;
             Some((min, max))
@@ -361,7 +360,6 @@ fn bounds(operand: &Operand) -> Option<(Value, Value)> {
 
 fn first_element(operand: &Operand) -> Option<Value> {
     match operand {
-        Operand::Pair(min, _) => Some(min.clone()),
         Operand::One(value) => match elements(value) {
             Some(items) => items.into_iter().next(),
             None => Some(value.clone()),
@@ -436,7 +434,6 @@ fn server_fault(condition: &Condition, scope: Scope) -> Option<Fault> {
     let values: &[&Value] = match &condition.operand {
         Operand::None => &[],
         Operand::One(value) => &[value],
-        Operand::Pair(min, max) => &[min, max],
     };
     let pattern = scope == Scope::Ontology && condition.op == Operator::Match;
     if !pattern && values.iter().any(|value| has_nul(value)) {
@@ -466,7 +463,6 @@ fn operation_fault(condition: &Condition, kind: Kind, scope: Scope) -> Option<Fa
     };
     match condition.op {
         Operator::Ex | Operator::Nex => None,
-        Operator::Unsupported(_) => UNSUPPORTED,
         Operator::Eq | Operator::Neq => match one {
             Some(value) if !fits(kind, value) => WRONG_TYPE,
             Some(value) if scope == Scope::Metadata && !is_scalar(value) => Some(
@@ -528,16 +524,13 @@ fn aggregator_fault(
     condition: &Condition,
     listed: bool,
 ) -> Option<&'static str> {
-    if let Aggregator::Unsupported(_) = aggregator {
-        return Some("unsupported aggregator");
-    }
     let picks_sample = matches!(
         aggregator,
         Aggregator::Max | Aggregator::Min | Aggregator::First | Aggregator::Last
     );
     let operation = match condition.op {
         Operator::Match => picks_sample,
-        Operator::Ex | Operator::Nex | Operator::Unsupported(_) => false,
+        Operator::Ex | Operator::Nex => false,
         _ => true,
     };
     if !operation {
@@ -568,9 +561,6 @@ fn expression(expression: &QueryExpression) -> Result<()> {
     let field = expression.field.as_str();
     if let Some(reason) = condition_fault(&expression.condition, Kind::Any, Scope::Ontology) {
         return Err(op_error(field, reason));
-    }
-    if let Some(Aggregator::Unsupported(_)) = expression.aggregator {
-        return Err(aggregator_error(field, "unsupported aggregator"));
     }
     let path = parse_field(field)
         .map_err(|reason| Error::invalid_argument(format!("bad field `{field}`: {reason}")))?;
@@ -990,15 +980,8 @@ mod tests {
             Condition::new(Operator::Between, Some(Value::IntegerArray(vec![1, 2, 3]))),
         );
         assert!(message(field(triple)).contains("wrong type"));
-        let mixed = QueryExpression::new(
-            "IMU.a.x",
-            None,
-            Condition {
-                op: Operator::Between,
-                operand: Operand::Pair(Value::Integer(1), Value::Float(2.0)),
-            },
-        );
-        assert!(message(field(mixed)).contains("wrong type"));
+        let array = Condition::new(Operator::Between, Some(Value::IntegerArray(vec![1, 2])));
+        assert_eq!(array, Condition::between(1, 2));
     }
 
     #[test]
@@ -1064,28 +1047,6 @@ mod tests {
         );
         let ex = QueryExpression::new("IMU.a.x", Some(Aggregator::Max), Condition::ex(true));
         assert!(message(field(ex)).contains("unsupported operation for the given aggregator"));
-    }
-
-    #[test]
-    fn percentiles() {
-        for code in [11, 12, 13, 0, 99] {
-            let expression = QueryExpression::new(
-                "IMU.a.x",
-                Some(Aggregator::from_proto(code)),
-                Condition::lt(1),
-            );
-            assert_eq!(
-                message(field(expression)),
-                "aggregator error on field `IMU.a.x`: unsupported aggregator",
-                "{code}"
-            );
-        }
-        let unknown = QueryExpression::new(
-            "IMU.a.x",
-            None,
-            Condition::new(Operator::from_proto(0), None),
-        );
-        assert!(message(field(unknown)).contains("unsupported operation"));
     }
 
     #[test]
