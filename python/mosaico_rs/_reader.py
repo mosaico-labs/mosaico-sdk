@@ -5,6 +5,7 @@ import json
 import logging
 import operator
 import time
+import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, overload
@@ -13,6 +14,7 @@ import pandas as pd
 import pyarrow as pa
 from mosaicolabs import Message as SdkMessage
 from mosaicolabs import SerializationFormat, Serializable, Session, SessionLevelErrorPolicy, Unmodeled
+from typing_extensions import deprecated
 
 from . import _core
 from ._errors import InvalidArgumentError, MosaicoError, OntologyMismatchError, SchemaError, StreamClosedError
@@ -109,7 +111,11 @@ class SequenceHandler:
     def timestamp_ns_max(self) -> int | None:
         return self._core.timestamp_ns_max
 
-    def topic_handler(self, topic_name: str, *, ontology_type: type[T]) -> TopicHandler[T]:
+    @overload
+    def topic_handler(self, topic_name: str) -> TopicHandler[Serializable]: ...
+    @overload
+    def topic_handler(self, topic_name: str, *, ontology_type: type[T]) -> TopicHandler[T]: ...
+    def topic_handler(self, topic_name: str, *, ontology_type: type[Serializable] = Serializable) -> TopicHandler[Any]:
         return open_topic(lambda: self._core.topic_handler(topic_name), ontology_type)
 
     def get_data_streamer(
@@ -670,10 +676,22 @@ class Message(Generic[T]):
     @overload
     def get_data(self) -> T: ...
     @overload
+    @deprecated(
+        "Message.get_data(target_type) is deprecated and will be removed in a future release; "
+        "use get_data() instead, and isinstance() to check its type",
+        category=FutureWarning,
+    )
     def get_data(self, target_type: type[S]) -> S | None: ...
     def get_data(self, target_type: type[Serializable] | None = None) -> Serializable | None:
-        if target_type is not None and not issubclass(self.ontology_type(), target_type):
-            return None
+        if target_type is not None:
+            warnings.warn(
+                "Message.get_data(target_type) is deprecated and will be removed in a future release; "
+                "use get_data() instead, and isinstance() to check its type",
+                FutureWarning,
+                stacklevel=2,
+            )
+            if not issubclass(self.ontology_type(), target_type):
+                return None
         if self._spec is None:
             return self.data
         return self._spec.build(self.data)

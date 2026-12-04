@@ -5,7 +5,7 @@ import logging
 import operator
 import os
 from collections.abc import Iterator
-from typing import Any, TypeVar
+from typing import Any, TypeVar, overload
 
 from mosaicolabs import (
     GRPCCompression,
@@ -179,7 +179,13 @@ class MosaicoClient:
     def sequence_handler(self, sequence_name: str) -> SequenceHandler:
         return SequenceHandler(self._core, self._core.sequence_handler(sequence_name))
 
-    def topic_handler(self, sequence_name: str, topic_name: str, *, ontology_type: type[T]) -> TopicHandler[T]:
+    @overload
+    def topic_handler(self, sequence_name: str, topic_name: str) -> TopicHandler[Serializable]: ...
+    @overload
+    def topic_handler(self, sequence_name: str, topic_name: str, *, ontology_type: type[T]) -> TopicHandler[T]: ...
+    def topic_handler(
+        self, sequence_name: str, topic_name: str, *, ontology_type: type[Serializable] = Serializable
+    ) -> TopicHandler[Any]:
         return open_topic(lambda: self._core.topic_handler(sequence_name, topic_name), ontology_type)
 
     def sequence_create(

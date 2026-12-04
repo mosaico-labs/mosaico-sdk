@@ -1,4 +1,5 @@
 import logging
+import warnings
 from collections.abc import Iterator
 
 import pytest
@@ -37,6 +38,23 @@ def test_unreadable_topic_skipped(client: m.MosaicoClient, server: FakeServer, c
     with caplog.at_level(logging.ERROR, logger="mosaicolabs.reader"):
         handler.reload()
     assert len([r for r in caplog.records if r.name == "mosaicolabs.reader"]) == 2
+
+
+def test_default_ontology_type(client: m.MosaicoClient, server: FakeServer) -> None:
+    server.sequences["seq"] = [topic_meta("seq/imu")]
+    for handler in (client.topic_handler("seq", "/imu"), client.sequence_handler("seq").topic_handler("/imu")):
+        assert repr(handler) == "TopicHandler('seq', '/imu', IMU)"
+
+
+def test_get_data_type_deprecated() -> None:
+    imu = IMU(acceleration=Vector3d(x=1, y=2, z=3), angular_velocity=Vector3d(x=0, y=0, z=0))
+    msg = m.Message(timestamp_ns=1, data=imu)
+    with pytest.warns(FutureWarning, match=r"get_data\(target_type\) is deprecated") as record:
+        assert msg.get_data(IMU) is imu
+    assert [w.filename for w in record] == [__file__]
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert msg.get_data() is imu
 
 
 def test_message_timestamp() -> None:
