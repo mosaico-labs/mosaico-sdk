@@ -40,13 +40,14 @@ impl Ontology for Value {
     }
 }
 
-async fn client() -> Option<MosaicoClient> {
-    let port = std::env::var("MOSAICO_PORT").ok()?.parse().ok()?;
-    Some(
-        MosaicoClient::connect(ConnectOptions::new("localhost", port))
-            .await
-            .expect("mosaicod reachable on MOSAICO_PORT"),
-    )
+async fn client() -> MosaicoClient {
+    let port = std::env::var("MOSAICO_PORT")
+        .expect("MOSAICO_PORT is not set: e2e tests need mosaicod")
+        .parse()
+        .expect("MOSAICO_PORT is not a port number");
+    MosaicoClient::connect(ConnectOptions::new("localhost", port))
+        .await
+        .expect("mosaicod reachable on MOSAICO_PORT")
 }
 
 fn unique(prefix: &str) -> String {
@@ -161,10 +162,9 @@ async fn values(handler: &TopicHandler, range: impl Into<TimestampRange>) -> Res
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
 async fn read_back() {
-    let Some(client) = client().await else {
-        return;
-    };
+    let client = client().await;
     let sequence = unique("rust_e2e_read_back");
     write(&client, &sequence).await;
     let handler = client.topic_handler(&sequence, "value").await.unwrap();
@@ -202,13 +202,10 @@ async fn read_back() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
 async fn handler_close() {
-    let Some(client) = client().await else {
-        return;
-    };
-    let Some(cleanup) = self::client().await else {
-        return;
-    };
+    let client = client().await;
+    let cleanup = self::client().await;
     let sequence = unique("rust_e2e_handler_close");
     write(&client, &sequence).await;
     let handler = client.topic_handler(&sequence, "/value").await.unwrap();
@@ -237,10 +234,9 @@ async fn handler_close() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
 async fn topic_metadata_roundtrip() {
-    let Some(client) = client().await else {
-        return;
-    };
+    let client = client().await;
     let sequence = unique("rust_e2e_topic_metadata");
     let metadata = rig();
     write_metadata(&client, &sequence, &metadata).await;
@@ -271,10 +267,9 @@ async fn topic_metadata_roundtrip() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
 async fn sequence_metadata_typed() {
-    let Some(client) = client().await else {
-        return;
-    };
+    let client = client().await;
     let sequence = unique("rust_e2e_sequence_metadata");
     let metadata = rig();
     write_metadata(&client, &sequence, &metadata).await;
@@ -296,10 +291,9 @@ async fn sequence_metadata_typed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs mosaicod on MOSAICO_PORT"]
 async fn topic_info() {
-    let Some(client) = client().await else {
-        return;
-    };
+    let client = client().await;
     let info = client.info();
     let semver = &info.semver;
     assert!(info.version.starts_with(&format!(

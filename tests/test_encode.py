@@ -3,18 +3,26 @@ import decimal
 import enum
 import fractions
 import random
-from typing import Any, cast
+import warnings
+from collections import OrderedDict
+from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any, Optional, cast
+from unittest.mock import patch
 
 import mosaicolabs.bridges.ros.data_ontology  # noqa: F401
 import numpy as np
 import pyarrow as pa
 import pytest
 from mosaicolabs import Serializable, Unmodeled
+from mosaicolabs.models.core.base_model import BaseModel
 from mosaicolabs.models.core.helpers import resolve_ontology_class
+from pydantic import ConfigDict, Field, RootModel, SerializeAsAny, computed_field, field_serializer, model_serializer
+from typing_extensions import TypeAliasType
 
 import mosaico_rs as m
 from mosaico_rs import _core
-from mosaico_rs._schema import wire_schema
+from mosaico_rs._schema import encodes_by_fields, wire_schema
 
 from .conftest import random_objects, random_value
 
@@ -87,6 +95,59 @@ def outcome(convert: Any, schema: pa.Schema, row: dict[str, Any]) -> Any:
     return batch.column(1).to_pylist()
 
 
+class EncodePart(BaseModel):
+    a: float
+    tags: list[str] | None = None
+
+
+class EncodeWhole(Serializable):
+    part: EncodePart
+    parts: list[EncodePart] = []
+    label: str | None = None
+
+
+@dataclass
+class EncodeLike:
+    a: float
+    tags: list[str] | None = None
+
+
+class RefusedPart(BaseModel):
+    a: float
+
+
+class RefusedPoly(BaseModel):
+    model_config = ConfigDict(polymorphic_serialization=True)
+    a: float
+
+
+class RefusedLoose(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    a: float
+
+
+class RefusedDumped(BaseModel):
+    a: float
+
+    @model_serializer
+    def _dump(self) -> dict[str, Any]:
+        return {"a": self.a}
+
+
+class RefusedRoot(RootModel[float]):
+    pass
+
+
+class RefusedNode(BaseModel):
+    v: float
+    child: "RefusedNode | None" = None
+
+
+RefusedAlias = TypeAliasType("RefusedAlias", Optional["RefusedAlias"])  # pyright: ignore[reportGeneralTypeIssues]
+
+PART = pa.struct([pa.field("a", pa.float64())])
+
+
 def test_all_classes() -> None:
     rng = random.Random(3)
     checked = 0
@@ -100,6 +161,99 @@ def test_all_classes() -> None:
         assert same(wire_schema(cls), [o._encode() for o in objects]), tag
         checked += 1
     assert checked == 59
+
+
+def test_model_rows() -> None:
+    rng = random.Random(4)
+    checked = 0
+    for tag in sorted(Serializable._list_registered()):
+        cls = Serializable._get_class_type(tag)
+        assert cls is not None
+        if issubclass(cls, Unmodeled) or not cls.__module__.startswith("mosaicolabs."):
+            continue
+        schema = wire_schema(cls)
+        assert encodes_by_fields(cls, schema), tag
+        objects = random_objects(cls, 40, rng)
+        dumped = encode(schema, [o._encode() for o in objects])
+        with patch.object(cls, "_encode", side_effect=AssertionError(tag)):
+            direct = encode(schema, objects)
+        assert direct.equals(dumped), tag
+        checked += 1
+    assert checked == 59
+
+
+def ontology(name: str, fields: dict[str, Any], **body: Any) -> type[Serializable]:
+    namespace = {"__annotations__": fields, "__module__": __name__, **body}
+    return type(name, (Serializable,), namespace, skip_schema_generation=True, skip_query_proxy_ingestion=True)
+
+
+def payload(*fields: pa.Field) -> pa.Schema:
+    return pa.schema([pa.field("timestamp_ns", pa.int64(), False), *fields])
+
+
+def test_fields_refused() -> None:
+    x = pa.field("x", pa.float64())
+    leaf = pa.struct([pa.field("v", pa.float64())])
+    node = pa.struct([pa.field("v", pa.float64()), pa.field("child", leaf)])
+    halved = field_serializer("x")(lambda self, v: v / 2)
+    computed = computed_field(return_type=float)(property(lambda self: 1.0))
+    cases = [
+        (ontology("RefusedAliasField", {"x": float}, x=Field(alias="y")), [x]),
+        (ontology("RefusedExcluded", {"x": float}, x=Field(exclude=True)), [x]),
+        (ontology("RefusedHalved", {"x": float}, _halved=halved), [x]),
+        (ontology("RefusedComputed", {"x": float}, y=computed), [x]),
+        (ontology("RefusedExtra", {"x": float}, model_config=ConfigDict(extra="allow")), [x]),
+        (ontology("RefusedLooseField", {"p": RefusedLoose}), [pa.field("p", PART)]),
+        (ontology("RefusedDumpedItems", {"ps": list[RefusedDumped]}), [pa.field("ps", pa.list_(PART))]),
+        (ontology("RefusedRootField", {"r": RefusedRoot}), [pa.field("r", pa.float64())]),
+        (ontology("RefusedUnion", {"u": int | str}), [pa.field("u", pa.int64())]),
+        (ontology("RefusedTuple", {"t": tuple[float, float]}), [pa.field("t", pa.list_(pa.float64()))]),
+        (ontology("RefusedAny", {"a": Any}), [pa.field("a", pa.float64())]),
+        (ontology("RefusedSet", {"s": set[int]}), [pa.field("s", pa.list_(pa.int64()))]),
+        (ontology("RefusedPolyField", {"p": RefusedPoly}), [pa.field("p", PART)]),
+        (ontology("RefusedAsAny", {"p": SerializeAsAny[RefusedPart]}), [pa.field("p", PART)]),
+        (ontology("RefusedOutside", {"x": float, "y": float}), [x]),
+        (ontology("RefusedMissing", {"x": float}), [x, pa.field("z", pa.float64())]),
+        (ontology("RefusedTree", {"n": RefusedNode}), [pa.field("n", node)]),
+        (ontology("RefusedLoop", {"x": Optional[RefusedAlias]}, x=None), [pa.field("x", pa.int64())]),
+    ]
+    plain = ontology("RefusedNone", {"p": RefusedPart, "xs": list[float]})
+    assert encodes_by_fields(plain, payload(pa.field("p", PART), pa.field("xs", pa.list_(pa.float64()))))
+    for cls, fields in cases:
+        assert not encodes_by_fields(cls, payload(*fields)), cls.__name__
+
+
+def attempt(row: Any) -> Any:
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return encode(wire_schema(EncodeWhole), [row]).to_pylist()
+    except m.InvalidArgumentError as e:
+        return str(e)
+
+
+def test_unvalidated_models() -> None:
+    part, whole = EncodePart.model_construct, EncodeWhole.model_construct
+    cases = [
+        whole(parts=[]),
+        whole(part={"a": 1.0}, parts=(part(a=2.0, tags=("x",)),)),
+        whole(part=part(a="x"), parts=[]),
+        whole(part=part(a=1.0, tags=[None]), parts=[]),
+        whole(part=part(a=1.0), parts=[part()]),
+        whole(part=part(a=1.0), parts=[], label=b"\xff"),
+        whole(part=part(a=3), parts=[]),
+        whole(part=SimpleNamespace(a=2.0, tags=None), parts=[]),
+        whole(part=EncodeLike(a=2.5), parts=[]),
+        whole(part=OrderedDict(a=3.0), parts=[]),
+        whole(part=part(a=1.0), parts=(part(a=2.0),)),
+        whole(part=part(a=1.0, tags=np.array(["x"])), parts=[]),
+    ]
+    for obj in cases:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            dumped = obj._encode()
+        assert attempt(obj) == attempt(dumped)
+    assert "got EncodePart" in attempt({"part": EncodePart(a=1.0)})
 
 
 def test_random_unmodeled() -> None:

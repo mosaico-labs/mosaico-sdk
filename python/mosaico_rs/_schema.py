@@ -58,6 +58,97 @@ def wire_schema(ontology: type[Serializable]) -> pa.Schema:
     return pa.schema([*Message.__msco_pyarrow_struct__, *ontology.__msco_pyarrow_struct__])
 
 
+_LEAVES = frozenset({"int", "float", "str", "bool", "bytes", "enum", "literal"})
+_WRAPPERS = frozenset({"default", "nullable", "model-field", "function-after", "function-before", "function-wrap"})
+_CONFIG = frozenset(
+    {
+        "title",
+        "strict",
+        "extra_fields_behavior",
+        "typed_dict_total",
+        "from_attributes",
+        "loc_by_alias",
+        "revalidate_instances",
+        "validate_default",
+        "str_max_length",
+        "str_min_length",
+        "str_strip_whitespace",
+        "str_to_lower",
+        "str_to_upper",
+        "allow_inf_nan",
+        "ser_json_timedelta",
+        "ser_json_temporal",
+        "ser_json_bytes",
+        "ser_json_inf_nan",
+        "val_json_bytes",
+        "hide_input_in_errors",
+        "validation_error_cause",
+        "coerce_numbers_to_str",
+        "regex_engine",
+        "cache_strings",
+        "validate_by_alias",
+        "validate_by_name",
+        "serialize_by_alias",
+        "url_preserve_empty_path",
+    }
+)
+
+
+def encodes_by_fields(ontology: type[Serializable], schema: pa.Schema) -> bool:
+    if ontology._encode is not Serializable._encode or ontology.model_dump is not BaseModel.model_dump:
+        return False
+    payload = pa.struct([f for f in schema if f.name != "timestamp_ns"])
+    node = ontology.__dict__.get("__pydantic_core_schema__")
+    try:
+        return _plain(node, payload, {}, frozenset())
+    except RecursionError:
+        return False
+
+
+def _plain(node: Any, t: pa.DataType, defs: dict[str, Any], seen: frozenset[str]) -> bool:
+    if not isinstance(node, dict) or any(str(key).startswith("serialization") for key in node):
+        return False
+    ref = node.get("ref")
+    if isinstance(ref, str):
+        if ref in seen:
+            return False
+        seen = seen | {ref}
+    kind = node.get("type")
+    if kind == "definitions":
+        for definition in node.get("definitions") or ():
+            if isinstance(definition, dict) and isinstance(definition.get("ref"), str):
+                defs[definition["ref"]] = definition
+        return _plain(node.get("schema"), t, defs, seen)
+    if kind == "definition-ref":
+        return _plain(defs.get(node.get("schema_ref", "")), t, defs, seen)
+    if kind in _WRAPPERS:
+        return _plain(node.get("schema"), t, defs, seen)
+    if kind == "model":
+        config = node.get("config") or {}
+        return (
+            not node.get("root_model")
+            and isinstance(config, dict)
+            and config.keys() <= _CONFIG
+            and config.get("extra_fields_behavior") != "allow"
+            and _plain(node.get("schema"), t, defs, seen)
+        )
+    if kind == "model-fields":
+        fields = node.get("fields")
+        return (
+            isinstance(t, pa.StructType)
+            and isinstance(fields, dict)
+            and not node.get("computed_fields")
+            and node.get("extra_behavior") != "allow"
+            and set(fields) == {f.name for f in t}
+            and all(_plain(fields[f.name], f.type, defs, seen) for f in t)
+        )
+    if kind == "list":
+        return (pa.types.is_list(t) or pa.types.is_fixed_size_list(t)) and _plain(
+            node.get("items_schema"), t.value_type, defs, seen
+        )
+    return kind in _LEAVES
+
+
 @dataclass(frozen=True)
 class OntologySpec:
     ontology: type[Serializable]

@@ -124,17 +124,19 @@ def same_view(view: Any, obj: Any) -> None:
         if isinstance(v, _View):
             if o is not None:
                 same_view(v, o)
-        elif isinstance(v, tuple):
-            assert o is not None and len(v) == len(o), name
-            for a, b in zip(v, o):
-                if isinstance(a, _View):
-                    same_view(a, b)
-                elif isinstance(a, tuple):
-                    assert list(a) == b, name
-                else:
-                    same_leaf(a, b, name)
         else:
-            same_leaf(v, o, name)
+            same_item(v, o, name)
+
+
+def same_item(view: Any, obj: Any, name: str) -> None:
+    if isinstance(view, _View):
+        same_view(view, obj)
+    elif isinstance(view, tuple):
+        assert obj is not None and len(view) == len(obj), name
+        for a, b in zip(view, obj):
+            same_item(a, b, name)
+    else:
+        same_leaf(view, obj, name)
 
 
 def same_leaf(view: Any, obj: Any, name: str) -> None:
@@ -157,7 +159,11 @@ def outcome(call: Any) -> tuple[Any, BaseException | None]:
 def test_registered_sweep() -> None:
     rng = random.Random(5)
     registered = [Serializable._get_class_type(tag) for tag in sorted(Serializable._list_registered())]
-    classes = [c for c in registered if c is not None and not issubclass(c, Unmodeled)]
+    classes = [
+        c
+        for c in registered
+        if c is not None and not issubclass(c, Unmodeled) and (c.__module__.startswith("mosaicolabs.") or c.__module__ == __name__)
+    ]
     assert len(classes) >= 59
     same = 0
     for ontology in classes:

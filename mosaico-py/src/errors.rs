@@ -10,6 +10,7 @@ pyo3::import_exception!(mosaico_rs._errors, TopicNotFoundError);
 pyo3::import_exception!(mosaico_rs._errors, InvalidArgumentError);
 pyo3::import_exception!(mosaico_rs._errors, AlreadyExistsError);
 pyo3::import_exception!(mosaico_rs._errors, PermissionDeniedError);
+pyo3::import_exception!(mosaico_rs._errors, StateError);
 pyo3::import_exception!(mosaico_rs._errors, ServerError);
 pyo3::import_exception!(mosaico_rs._errors, StreamError);
 pyo3::import_exception!(mosaico_rs._errors, SchemaError);
@@ -26,6 +27,7 @@ pub(crate) fn to_py(error: Error) -> PyErr {
         ErrorKind::Unauthenticated | ErrorKind::PermissionDenied => {
             PermissionDeniedError::new_err(message)
         }
+        ErrorKind::FailedPrecondition => StateError::new_err(message),
         ErrorKind::Closed => StreamClosedError::new_err(message),
         ErrorKind::Stream => StreamError::new_err(message),
         ErrorKind::Schema => SchemaError::new_err(message),

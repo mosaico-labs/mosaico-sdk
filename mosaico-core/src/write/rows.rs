@@ -10,11 +10,17 @@ use crate::ontology::TIMESTAMP_COLUMN;
 use crate::ontology::{Encode, RecordBuilder};
 use crate::write::batch_writer::plain_schema;
 use crate::write::topic::FlushPolicy;
-use crate::write::values::{RowColumns, RowValue};
+use crate::write::values::{Row, RowColumns};
 
 const CHUNK_BYTES: usize = 1 << 20;
 const TIMESTAMP_BYTES: usize = 8;
 
+/// Returns the Arrow schema of a topic that stores the type `T`.
+///
+/// The schema has a non-nullable Int64 `timestamp_ns` column first, then the fields of
+/// [`Encode::fields`]. [`crate::SequenceWriter::topic_create_for`] creates topics with it, and
+/// it is the schema that the batches of [`crate::TopicWriter::push_batch`] need on such a
+/// topic.
 pub fn record_schema<T: Encode>() -> SchemaRef {
     let timestamp = Arc::new(Field::new(TIMESTAMP_COLUMN, DataType::Int64, false));
     let fields: Vec<_> = std::iter::once(timestamp)
@@ -180,13 +186,13 @@ impl ValueRows {
         &self.schema
     }
 
-    pub(super) fn check(&self, values: &[RowValue]) -> Result<usize> {
-        self.columns.check(values)
+    pub(super) fn check(&self, row: &Row) -> Result<usize> {
+        self.columns.check(row)
     }
 
-    pub(super) fn append(&mut self, timestamp_ns: i64, values: &[RowValue], size: usize) {
+    pub(super) fn append(&mut self, timestamp_ns: i64, row: &Row, size: usize) {
         self.timestamps.push(timestamp_ns);
-        self.columns.append(values);
+        self.columns.append(row);
         self.fill.add(1, size + TIMESTAMP_BYTES);
     }
 }
@@ -222,15 +228,28 @@ impl Rows for ValueRows {
 }
 
 #[doc(hidden)]
-pub fn encode_rows(schema: SchemaRef, rows: &[(i64, Vec<RowValue>)]) -> Result<RecordBatch> {
-    let mut buffer = ValueRows::new(plain_schema(&schema))?;
-    for (timestamp_ns, values) in rows {
-        let size = buffer.check(values)?;
-        buffer.append(*timestamp_ns, values, size);
+pub struct RowEncoder {
+    buffer: ValueRows,
+}
+
+impl RowEncoder {
+    pub fn new(schema: SchemaRef) -> Result<Self> {
+        Ok(Self {
+            buffer: ValueRows::new(plain_schema(&schema))?,
+        })
     }
-    match buffer.take(false)? {
-        Some(chunk) => Ok(chunk.batch),
-        None => Ok(RecordBatch::new_empty(buffer.schema.clone())),
+
+    pub fn push(&mut self, timestamp_ns: i64, row: &Row) -> Result<()> {
+        let size = self.buffer.check(row)?;
+        self.buffer.append(timestamp_ns, row, size);
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<RecordBatch> {
+        match self.buffer.take(false)? {
+            Some(chunk) => Ok(chunk.batch),
+            None => Ok(RecordBatch::new_empty(self.buffer.schema.clone())),
+        }
     }
 }
 

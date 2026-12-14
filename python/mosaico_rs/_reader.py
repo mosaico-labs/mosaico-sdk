@@ -703,5 +703,5 @@ class Message(Generic[T]):
 
     def ontology_tag(self) -> str:
         if self._spec is None:
-            return type(self.data).ontology_tag()
+            return getattr(self.data, "__ontology_tag__")
         return self._spec.tag

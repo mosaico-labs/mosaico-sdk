@@ -26,7 +26,7 @@ from . import _core
 from ._errors import InvalidArgumentError, TopicNotFoundError
 from ._reader import Message as ReadMessage
 from ._reader import TopicBatchStreamer
-from ._schema import check_ontology, is_int64, optional_int64, wire_schema
+from ._schema import check_ontology, encodes_by_fields, is_int64, optional_int64, wire_schema
 
 _TERMINAL = (TopicWriterStatus.Finalized, TopicWriterStatus.FinalizedWithError)
 _RECORD_KINDS: dict[type[Serializable], str] = {
@@ -274,6 +274,7 @@ class TopicWriter:
         self._payload = pa.schema(list(ontology.__msco_pyarrow_struct__))
         self._kind = _RECORD_KINDS.get(ontology)
         self._generic = self._kind is None and core.generic
+        self._by_fields = ontology if self._generic and encodes_by_fields(ontology, schema) else None
         self._dropped_warned = False
 
     def __enter__(self) -> TopicWriter:
@@ -351,6 +352,8 @@ class TopicWriter:
             raise self._core.reject(f"'timestamp_ns' must be an int64, got {timestamp!r}")
         if self._kind is not None:
             self._core.push(self._kind, timestamp, data)
+            return
+        if type(data) is self._by_fields and self._core.push_values(timestamp, data):
             return
         if self._generic:
             try:

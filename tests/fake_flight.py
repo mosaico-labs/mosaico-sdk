@@ -56,8 +56,11 @@ def decode_intersect(body: bytes) -> Any:
 
 
 class FakeServer(fl.FlightServerBase):
-    def __init__(self) -> None:
-        super().__init__("grpc://127.0.0.1:0")
+    def __init__(self, tls: fl.CertKeyPair | None = None) -> None:
+        if tls is None:
+            super().__init__("grpc://127.0.0.1:0")
+        else:
+            super().__init__("grpc+tls://127.0.0.1:0", tls_certificates=[tls])
         self.calls: list[tuple[str, bytes]] = []
         self.replies: dict[str, Reply] = {}
         self.writing: set[str] = set()

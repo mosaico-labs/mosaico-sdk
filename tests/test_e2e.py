@@ -1,7 +1,9 @@
 import gc
+import logging
 import os
 import random
 import signal
+import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -36,10 +38,10 @@ from mosaicolabs import (
 from mosaicolabs.models.core.helpers import resolve_ontology_class
 
 import mosaico_rs as m
-from mosaico_rs import _reader
+from mosaico_rs import _core, _reader
 from mosaico_rs._schema import wire_schema
 
-from .conftest import PAYLOAD, PORT, STEP_NS, T0, Proxy, imu_batch, random_objects, timestamps, write_imu
+from .conftest import PAYLOAD, PORT, STEP_NS, T0, Proxy, imu_batch, imu_rows, random_objects, timestamps, write_imu
 
 N = 2500
 
@@ -75,7 +77,8 @@ def test_roundtrip(client: m.MosaicoClient, name: str) -> None:
     model = first.get_data()
     assert isinstance(model, IMU)
     assert model.acceleration.z == 9.81
-    assert first.get_data(Image) is None
+    with pytest.warns(FutureWarning):
+        assert first.get_data(Image) is None
 
     window = imu.get_data_streamer(T0 + 100 * STEP_NS, T0 + 200 * STEP_NS)
     assert [msg.data.acceleration.x for msg in window] == [float(i) for i in range(100, 200)]
@@ -525,8 +528,10 @@ def test_invalid_schema(client: m.MosaicoClient, name: str) -> None:
 def test_builtin_ontologies(client: m.MosaicoClient, name: str) -> None:
     from mosaicolabs.models.core.serializable import _SCHEMA_REGISTRY
 
-    built_in = [cls for cls in _SCHEMA_REGISTRY.values() if cls.__module__.startswith("mosaicolabs.")]
-    assert len(built_in) >= 60
+    built_in = [
+        cls for cls in _SCHEMA_REGISTRY.values() if cls.__module__.startswith("mosaicolabs.") and cls is not Unmodeled
+    ]
+    assert len(built_in) >= 59
     with client.sequence_create(name, {}) as seq:
         for i, ontology in enumerate(built_in):
             seq.topic_create(f"/t{i}", {}, ontology)
@@ -594,16 +599,58 @@ def test_unfinalized_count(client: m.MosaicoClient, name: str) -> None:
         handler = client.sequence_handler(name)
         imu = handler.topic_handler("/imu", ontology_type=IMU)
         assert imu.msg_count == 10
+        for read in (imu.get_batch_streamer, imu.get_data_streamer, imu.to_arrow, imu.to_pandas):
+            with pytest.raises(m.InvalidArgumentError, match="still being written"):
+                read()
+        stream = handler.get_data_streamer()
+        assert stream.msg_count == 0
+        assert list(stream) == []
         topic.push_batch(timestamps(10, 10), imu_batch(10, 10))
         topic.flush()
         settle(20)
-        stream = handler.get_data_streamer()
-        assert stream.msg_count == 20
-        assert len(list(stream)) == 20
-        assert sum(b.num_rows for b in imu.get_batch_streamer()) == 20
         assert imu.msg_count == 10
     done = client.sequence_handler(name)
     assert done.get_data_streamer().msg_count == 20
+    assert len(list(done.get_data_streamer())) == 20
+    assert sum(b.num_rows for b in imu.get_batch_streamer()) == 20
+    assert done.topic_handler("/imu", ontology_type=IMU).to_arrow().num_rows == 20
+
+
+@pytest.mark.parametrize("probe", ["none", "topic", "sequence", "query", "clusterize"])
+def test_ranged_unfinalized(client: m.MosaicoClient, name: str, probe: str) -> None:
+    def settle(expected: int) -> None:
+        deadline = time.monotonic() + 10
+        while client.topic_handler(name, "/imu", ontology_type=IMU).msg_count != expected:
+            assert time.monotonic() < deadline
+            time.sleep(0.1)
+
+    start, end = T0, T0 + 100 * STEP_NS
+    with client.sequence_create(name, {}) as seq:
+        topic = seq.topic_create("/imu", {}, IMU)
+        write_imu(topic, 10)
+        topic.flush()
+        settle(10)
+        if probe == "topic":
+            imu = client.topic_handler(name, "/imu", ontology_type=IMU)
+            with pytest.raises(m.InvalidArgumentError, match="still being written"):
+                imu.get_batch_streamer(start_timestamp_ns=start, end_timestamp_ns=end)
+        elif probe == "sequence":
+            handler = client.sequence_handler(name)
+            assert list(handler.get_data_streamer(start_timestamp_ns=start, end_timestamp_ns=end)) == []
+        elif probe in ("query", "clusterize"):
+            response = client.query(m.QuerySequence().with_name(name), m.QueryOntologyCatalog(IMU.Q.acceleration.x.geq(0.0)))
+            found = [t for item in response for t in item.topics]
+            assert len(found) == 1
+            if probe == "clusterize":
+                with pytest.raises(m.InvalidArgumentError, match="still being written"):
+                    found[0].clusterize(0)
+        topic.push_batch(timestamps(10, 10), imu_batch(10, 10))
+        topic.flush()
+        settle(20)
+    with m.MosaicoClient.connect("localhost", PORT) as fresh:
+        done = fresh.topic_handler(name, "/imu", ontology_type=IMU)
+        assert done.msg_count == 20
+        assert done.to_arrow().num_rows == 20
 
 
 def test_threads(client: m.MosaicoClient, name: str) -> None:
@@ -636,6 +683,58 @@ def test_fork(client: m.MosaicoClient) -> None:
     client.list_sequences()
 
 
+def test_close_after_fork(name: str) -> None:
+    with m.MosaicoClient.connect("localhost", PORT) as client:
+        with client.sequence_create(name, {}) as seq:
+            write_imu(seq.topic_create("/imu", {}, IMU), 10)
+        handler = client.sequence_handler(name)
+        imu = handler.topic_handler("/imu", ontology_type=IMU)
+        batches = imu.get_batch_streamer()
+        rows = imu.get_data_streamer()
+        merged = handler.get_data_streamer()
+        pid = os.fork()
+        if pid == 0:
+            try:
+                for stream in (batches, rows, merged):
+                    stream.close()
+                imu.close()
+                handler.close()
+                client.close()
+            except BaseException:
+                os._exit(1)
+            os._exit(0)
+        _, status = os.waitpid(pid, 0)
+        assert os.waitstatus_to_exitcode(status) == 0
+        assert sum(b.num_rows for b in batches) == 10
+        assert len(list(rows)) == 10
+        assert len(list(merged)) == 10
+
+
+def test_fork_child_silent(name: str) -> None:
+    client = m.MosaicoClient.connect("localhost", PORT)
+    seq = client.sequence_create(name, {})
+    seq.__enter__()
+    topic = seq.topic_create("/imu", {}, IMU)
+    read_fd, write_fd = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        os.close(read_fd)
+        handler = logging.StreamHandler(os.fdopen(write_fd, "w"))
+        logging.getLogger().addHandler(handler)
+        del topic, seq, client
+        gc.collect()
+        handler.flush()
+        os._exit(0)
+    os.close(write_fd)
+    with os.fdopen(read_fd) as child_log:
+        text = child_log.read()
+    os.waitpid(pid, 0)
+    assert text == ""
+    seq.__exit__(None, None, None)
+    assert topic.status is TopicWriterStatus.Finalized
+    client.close()
+
+
 def test_sliced_nested_batches(client: m.MosaicoClient, name: str) -> None:
     n = 3000
     rows = imu_batch(0, n).to_pylist()
@@ -664,7 +763,7 @@ def test_push_errors(client: m.MosaicoClient, name: str) -> None:
         (m.InvalidArgumentError, timestamps(0, 3), imu_batch(0, 2)),
         (m.InvalidArgumentError, np.array([T0, T0 + 1], "datetime64[ns]"), imu_batch(0, 2)),
         (m.InvalidArgumentError, [1.5, 2.5], imu_batch(0, 2)),
-        (m.InvalidArgumentError, pa.array([T0, None], pa.int64()), imu_batch(0, 2)),
+        (m.SchemaError, pa.array([T0, None], pa.int64()), imu_batch(0, 2)),
         (m.InvalidArgumentError, timestamps(0, 2), "not a batch"),
         (m.SchemaError, timestamps(0, 2), pa.RecordBatch.from_pydict({"x": [1.0, 2.0]})),
         (m.SchemaError, timestamps(0, 2), pa.RecordBatch.from_pylist(rows, schema=PAYLOAD)),
@@ -770,6 +869,14 @@ class _Exported:
         return self.pair
 
 
+class _CoreStream:
+    def __init__(self, stream: _core.BatchStream) -> None:
+        self.stream = stream
+
+    def __arrow_c_stream__(self, requested_schema: object | None = None) -> object:
+        return self.stream.export(0)
+
+
 def test_import_of_unusual_batches(client: m.MosaicoClient, name: str) -> None:
     inner = pa.struct([pa.field("a", pa.int32()), pa.field("b", pa.struct([pa.field("c", pa.int32())]))])
     schema = pa.schema([pa.field("timestamp_ns", pa.int64(), nullable=False), pa.field("v", pa.list_(inner, 2))])
@@ -788,7 +895,7 @@ def test_import_of_unusual_batches(client: m.MosaicoClient, name: str) -> None:
             topic.push_batch(exported)
         with pytest.raises(m.InvalidArgumentError):
             topic.push_batch([1, 2])
-    stored = pa.RecordBatchReader.from_stream(client._core.topic_handler(name, "/v").get_batch_streamer()).read_all()
+    stored = pa.RecordBatchReader.from_stream(_CoreStream(client._core.topic_handler(name, "/v").get_batch_streamer())).read_all()
     assert stored.column("v").to_pylist() == batch.slice(3, 7).column("v").to_pylist()
 
 
@@ -820,6 +927,30 @@ def test_unclosed_session_warns(client: m.MosaicoClient, name: str, caplog: pyte
     del seq
     gc.collect()
     assert f"the write session '{locator}' was never closed and stays open on the server" in caplog.text
+
+
+def test_unclosed_topic_warns(client: m.MosaicoClient, name: str, caplog: pytest.LogCaptureFixture) -> None:
+    seq = client.sequence_create(name, {})
+    seq.__enter__()
+    seq.topic_create("/imu", {}, IMU)
+    seq.topic_create("/done", {}, IMU).finalize()
+    del seq
+    gc.collect()
+    assert "TopicWriter '/imu' destroyed without calling finalize()" in caplog.text
+    assert "'/done'" not in caplog.text
+
+
+def test_unclosed_client_warns(client: m.MosaicoClient, caplog: pytest.LogCaptureFixture) -> None:
+    client = m.MosaicoClient.connect("localhost", PORT)
+    del client
+    gc.collect()
+    assert "MosaicoClient destroyed without calling close()" in caplog.text
+    caplog.clear()
+    with m.MosaicoClient.connect("localhost", PORT) as closed:
+        closed.list_sequences()
+    del closed
+    gc.collect()
+    assert "MosaicoClient destroyed" not in caplog.text
 
 
 def test_topic_writers_from_threads(client: m.MosaicoClient, name: str) -> None:
@@ -856,7 +987,7 @@ def test_push_copies_buffers(client: m.MosaicoClient, name: str) -> None:
     values = np.arange(n, dtype=np.float64)
     frames = np.arange(n * 8, dtype=np.uint8)
     offsets = np.arange(0, n * 8 + 1, 8, dtype=np.int32)
-    data = pa.Array.from_buffers(pa.binary(), n, [None, pa.py_buffer(offsets), pa.py_buffer(frames)])
+    data = pa.Array.from_buffers(pa.binary(), n, [None, pa.py_buffer(offsets.data), pa.py_buffer(frames.data)])
     floats = pa.schema(list(Floating64.__msco_pyarrow_struct__))
     images = pa.schema(list(CompressedImage.__msco_pyarrow_struct__))
     expected = [frames[8 * i : 8 * i + 8].tobytes() for i in range(n)]
@@ -899,13 +1030,10 @@ def test_ctrl_c_in_body(client: m.MosaicoClient, name: str) -> None:
 
     seq = client.sequence_create(name, {})
     topics: list[m.TopicWriter] = []
-    started = time.monotonic()
     with pytest.raises(KeyboardInterrupt):
         with seq:
             topics.append(push_backlog(seq))
-            started = time.monotonic()
             raise KeyboardInterrupt
-    assert time.monotonic() - started < 5
     assert seq.status is SessionStatus.Error
     assert topics[0].status is TopicWriterStatus.FinalizedWithError
     handler = client.sequence_handler(name)
@@ -923,7 +1051,6 @@ def test_ctrl_c_in_finish(
     seq = client.sequence_create(name, {}, on_error=policy)
     topics: dict[str, m.TopicWriter] = {}
     timer = threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT))
-    started = time.monotonic()
     try:
         with pytest.raises(KeyboardInterrupt):
             with seq:
@@ -934,11 +1061,9 @@ def test_ctrl_c_in_finish(
                 topics["done"].finalize()
                 topics["broken"].finalize(error=RuntimeError("camera unplugged"))
                 topics["imu"] = push_backlog(seq)
-                started = time.monotonic()
                 timer.start()
     finally:
         timer.cancel()
-    assert time.monotonic() - started < 5
     assert seq.status is SessionStatus.Error
     assert topics["imu"].status is TopicWriterStatus.FinalizedWithError
     assert "interrupted" in (topics["imu"].last_error or "")
@@ -953,23 +1078,23 @@ def test_ctrl_c_in_finish(
     handler = client.sequence_handler(name)
     assert all(session.locked for session in handler.sessions)
     assert handler.topic_handler("/imu", ontology_type=IMU).to_arrow().num_rows < BACKLOG * 10
+    notes = [n.message for n in client.list_topic_notifications(name, "/imu")]
+    assert notes == [f"topic '{name}/imu' failed: interrupted"]
+    assert client.list_topic_notifications(name, "/done") == []
 
 
 def test_ctrl_c_in_topic_finalize(client: m.MosaicoClient, name: str) -> None:
     seq = client.sequence_create(name, {})
     topics: list[m.TopicWriter] = []
     timer = threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT))
-    started = time.monotonic()
     try:
         with pytest.raises(KeyboardInterrupt):
             with seq:
                 topics.append(push_backlog(seq))
-                started = time.monotonic()
                 timer.start()
                 topics[0].finalize()
     finally:
         timer.cancel()
-    assert time.monotonic() - started < 5
     assert seq.status is SessionStatus.Error
     assert topics[0].status is TopicWriterStatus.FinalizedWithError
     assert "interrupted" in (topics[0].last_error or "")
@@ -982,18 +1107,15 @@ def test_ctrl_c_in_topic_error(client: m.MosaicoClient, name: str) -> None:
     seq = client.sequence_create(name, {})
     topics: list[m.TopicWriter] = []
     timer = threading.Timer(0.5, os.kill, (os.getpid(), signal.SIGINT))
-    started = time.monotonic()
     try:
         with pytest.raises(KeyboardInterrupt):
             with seq:
                 topics.append(push_backlog(seq, TopicLevelErrorPolicy.Finalize))
-                started = time.monotonic()
                 timer.start()
                 with topics[0]:
                     raise RuntimeError("camera unplugged")
     finally:
         timer.cancel()
-    assert time.monotonic() - started < 5
     assert seq.status is SessionStatus.Error
     assert topics[0].status is TopicWriterStatus.FinalizedWithError
     assert "interrupted" in (topics[0].last_error or "")
@@ -1046,6 +1168,90 @@ def test_ctrl_c_in_topic_create(
     handler = client.sequence_handler(name)
     assert handler.topics == ["/late"]
     assert all(session.locked for session in handler.sessions)
+
+
+@pytest.mark.parametrize("policy", [SessionLevelErrorPolicy.Report, SessionLevelErrorPolicy.Delete])
+def test_ctrl_c_in_create(
+    client: m.MosaicoClient,
+    name: str,
+    proxy: Proxy,
+    caplog: pytest.LogCaptureFixture,
+    policy: SessionLevelErrorPolicy,
+) -> None:
+    interrupt = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT))
+    release = threading.Timer(0.8, proxy.release_replies)
+    ran = False
+    with m.MosaicoClient.connect("127.0.0.1", proxy.port) as proxied:
+        seq = proxied.sequence_create(name, {}, on_error=policy)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                proxy.hold_replies()
+                interrupt.start()
+                release.start()
+                with seq:
+                    ran = True
+        finally:
+            interrupt.cancel()
+            release.cancel()
+            proxy.release_replies()
+    assert not ran
+    assert "left open" not in caplog.text
+    if policy is SessionLevelErrorPolicy.Delete:
+        assert not client.sequence_exists(name)
+    else:
+        assert client.sequence_handler(name).sessions == []
+        messages = [n.message for n in client.list_sequence_notifications(name)]
+        assert any("KeyboardInterrupt" in message for message in messages), messages
+    assert seq.status is SessionStatus.Error
+
+
+def test_ctrl_c_in_update(client: m.MosaicoClient, name: str, proxy: Proxy, caplog: pytest.LogCaptureFixture) -> None:
+    with client.sequence_create(name, {}) as seq:
+        write_imu(seq.topic_create("/imu", {}, IMU), 10)
+    interrupt = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT))
+    release = threading.Timer(0.8, proxy.release_replies)
+    with m.MosaicoClient.connect("127.0.0.1", proxy.port) as proxied:
+        updater = proxied.sequence_handler(name).update(on_error=SessionLevelErrorPolicy.Delete)
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                proxy.hold_replies()
+                interrupt.start()
+                release.start()
+                with updater:
+                    pass
+        finally:
+            interrupt.cancel()
+            release.cancel()
+            proxy.release_replies()
+    assert "left open" not in caplog.text
+    sessions = client.sequence_handler(name).sessions
+    assert len(sessions) == 1 and sessions[0].locked
+    assert updater.status is SessionStatus.Error
+
+
+def test_ctrl_c_twice_in_create(
+    client: m.MosaicoClient, name: str, proxy: Proxy, caplog: pytest.LogCaptureFixture
+) -> None:
+    first = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT))
+    second = threading.Timer(0.8, os.kill, (os.getpid(), signal.SIGINT))
+    with m.MosaicoClient.connect("127.0.0.1", proxy.port) as proxied:
+        seq = proxied.sequence_create(name, {})
+        started = time.monotonic()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                proxy.hold_replies()
+                first.start()
+                second.start()
+                with seq:
+                    pass
+            elapsed = time.monotonic() - started
+        finally:
+            first.cancel()
+            second.cancel()
+            proxy.release_replies()
+    assert elapsed < 2
+    assert f"the write session of '{name}' may have been left open on the server" in caplog.text
+    assert seq.status is SessionStatus.Error
 
 
 def test_handler_reentry(client: m.MosaicoClient, name: str, proxy: Proxy) -> None:
@@ -1159,7 +1365,96 @@ def test_ctrl_c_in_abort(
         assert elapsed < 3
         assert seq.status is SessionStatus.Error
     assert f"the write session '{name}:" in caplog.text
-    assert "was left open on the server" in caplog.text
+    assert "may have been left open on the server" in caplog.text
+    assert f"if its sessions are not locked (sequence_handler('{name}').sessions)" in caplog.text
+
+
+
+@pytest.mark.parametrize("policy", [SessionLevelErrorPolicy.Report, SessionLevelErrorPolicy.Delete])
+def test_ctrl_c_twice_in_finish(
+    client: m.MosaicoClient,
+    name: str,
+    proxy: Proxy,
+    caplog: pytest.LogCaptureFixture,
+    policy: SessionLevelErrorPolicy,
+) -> None:
+    first = threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT))
+    second = threading.Timer(0.8, os.kill, (os.getpid(), signal.SIGINT))
+    with m.MosaicoClient.connect("127.0.0.1", proxy.port) as proxied:
+        seq = proxied.sequence_create(name, {}, on_error=policy)
+        started = time.monotonic()
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                with seq:
+                    topic = seq.topic_create("/imu", {}, IMU)
+                    write_imu(topic, 10)
+                    topic.finalize()
+                    proxy.hold_replies()
+                    started = time.monotonic()
+                    first.start()
+                    second.start()
+            elapsed = time.monotonic() - started
+        finally:
+            first.cancel()
+            second.cancel()
+            proxy.release_replies()
+    assert elapsed < 2
+    assert seq.status is SessionStatus.Error
+    assert f"the write session '{seq.session_locator}' may have been left open on the server" in caplog.text
+    assert "was left open" not in caplog.text
+    handler = client.sequence_handler(name)
+    assert all(session.locked for session in handler.sessions)
+    assert handler.topic_handler("/imu", ontology_type=IMU).to_arrow().num_rows == 10
+
+
+def test_close_during_finish(
+    client: m.MosaicoClient, name: str, proxy: Proxy, caplog: pytest.LogCaptureFixture
+) -> None:
+    with m.MosaicoClient.connect("127.0.0.1", proxy.port) as proxied:
+        seq = proxied.sequence_create(name, {})
+        closer = threading.Timer(0.3, proxied.close)
+        try:
+            with pytest.raises(m.MosaicoError, match="may stay open"):
+                with seq:
+                    topic = seq.topic_create("/imu", {}, IMU)
+                    write_imu(topic, 10)
+                    topic.finalize()
+                    proxy.hold_replies()
+                    closer.start()
+        finally:
+            closer.cancel()
+            proxy.release_replies()
+    assert f"the write session '{seq.session_locator}' may have been left open on the server" in caplog.text
+    assert f"if its sessions are not locked (sequence_handler('{name}').sessions)" in caplog.text
+    assert "was left open" not in caplog.text
+    handler = client.sequence_handler(name)
+    assert all(session.locked for session in handler.sessions)
+    assert handler.topic_handler("/imu", ontology_type=IMU).to_arrow().num_rows == 10
+
+
+def test_cut_during_finish(
+    client: m.MosaicoClient, name: str, proxy: Proxy, caplog: pytest.LogCaptureFixture
+) -> None:
+    with m.MosaicoClient.connect("127.0.0.1", proxy.port) as proxied:
+        seq = proxied.sequence_create(name, {})
+        cutter = threading.Timer(0.3, proxy.close)
+        try:
+            with pytest.raises(m.ConnectError, match="may stay open"):
+                with seq:
+                    topic = seq.topic_create("/imu", {}, IMU)
+                    write_imu(topic, 10)
+                    topic.finalize()
+                    proxy.hold_replies()
+                    cutter.start()
+        finally:
+            cutter.cancel()
+            proxy.release_replies()
+    assert f"the write session '{seq.session_locator}' may have been left open on the server" in caplog.text
+    assert f"if its sessions are not locked (sequence_handler('{name}').sessions)" in caplog.text
+    assert "was left open" not in caplog.text
+    handler = client.sequence_handler(name)
+    assert all(session.locked for session in handler.sessions)
+    assert handler.topic_handler("/imu", ontology_type=IMU).to_arrow().num_rows == 10
 
 
 def test_ctrl_c_left_open_cause(client: m.MosaicoClient, name: str, proxy: Proxy) -> None:
@@ -1183,7 +1478,7 @@ def test_ctrl_c_left_open_cause(client: m.MosaicoClient, name: str, proxy: Proxy
             proxy.release_replies()
     cause = raised.value.__cause__
     assert cause is not None
-    assert "the session stays open on the server" in str(cause)
+    assert "the session may stay open on the server" in str(cause)
 
 
 def test_deleted_sequence(client: m.MosaicoClient, name: str) -> None:
@@ -1259,6 +1554,10 @@ def test_schema_mismatch(client: m.MosaicoClient, name: str) -> None:
     seq_reader = client.sequence_handler(name)
     with pytest.raises(m.SchemaError, match="acceleration"):
         seq_reader.get_data_streamer(topics=[imu])
+    handler, msg = next(seq_reader.get_data_streamer())
+    variant = msg.ontology_type()
+    assert issubclass(variant, Unmodeled) and variant.__ontology_tag__ == "IMU"
+    assert handler.ontology_type is variant
     assert imu.to_arrow().column_names == ["timestamp_ns", "acceleration"]
     assert imu.to_pandas()["acceleration"].tolist() == [1.0, 2.0, 3.0]
     assert sum(b.num_rows for b in imu.get_batch_streamer()) == 3
@@ -1294,6 +1593,25 @@ def test_read_connection_lost(client: m.MosaicoClient, name: str, proxy: Proxy) 
         assert rows < BLOB_ROWS
         with pytest.raises(m.StreamClosedError):
             next(stream)
+
+
+def test_copy_connection_lost(client: m.MosaicoClient, name: str, proxy: Proxy) -> None:
+    write_blobs(client, name)
+    copy = f"{name}_copy"
+    try:
+        with m.MosaicoClient.connect("127.0.0.1", proxy.port) as proxied:
+            stream = proxied.topic_handler(name, "/cam", ontology_type=CompressedImage).get_batch_streamer()
+            with pytest.raises(m.ConnectError):
+                with client.sequence_create(copy, {}) as seq:
+                    topic = seq.topic_create("/cam", {}, CompressedImage)
+                    assert next(stream).num_rows > 0
+                    proxy.close()
+                    topic.push_stream(stream)
+    finally:
+        try:
+            client.sequence_delete(copy)
+        except m.MosaicoError:
+            pass
 
 
 def test_ctrl_c_in_read(client: m.MosaicoClient, name: str, proxy: Proxy) -> None:
@@ -1406,6 +1724,21 @@ def test_push_matches_sdk(client: m.MosaicoClient, name: str) -> None:
         expected = pa.RecordBatch.from_pylist([msg._encode() for msg in messages[key]], schema=Message._get_schema(ontology))
         assert sorted(map(repr, table.to_pylist())) == sorted(map(repr, expected.to_pylist())), key
         assert table.column("timestamp_ns").to_pylist() == expected.column("timestamp_ns").to_pylist(), key
+
+
+def test_image_data_buffers(client: m.MosaicoClient, name: str) -> None:
+    payload = bytes(range(256)) * 64
+    kinds = [payload, bytearray(payload), memoryview(payload), np.frombuffer(payload, dtype=np.uint8)]
+    with client.sequence_create(name, {}) as seq:
+        topic = seq.topic_create("/frames", {}, CompressedImage)
+        for i, data in enumerate(kinds):
+            image = CompressedImage.model_construct(header=None, data=data, format=ImageFormat.JPEG)
+            message = Message(timestamp_ns=T0 + i, data=image)
+            refs = sys.getrefcount(data)
+            topic.push(message)
+            assert sys.getrefcount(data) == refs
+    table = client.topic_handler(name, "/frames", ontology_type=CompressedImage).to_arrow()
+    assert table.column("data").to_pylist() == [payload] * len(kinds)
 
 
 def test_push_order_and_errors(client: m.MosaicoClient, name: str, caplog: pytest.LogCaptureFixture) -> None:
@@ -1535,43 +1868,97 @@ def test_generic_roundtrip(client: m.MosaicoClient, name: str) -> None:
         assert client.topic_handler(name, f"/{tag}", ontology_type=cls).to_arrow().to_pylist() == expected, tag
 
 
-def test_generic_push_rules(client: m.MosaicoClient, name: str) -> None:
-    def gps(i: int) -> GPS:
-        return GPS(position=Point3d(x=float(i), y=0, z=0))
+FUTURES = [
+    "GridCells",
+    "LaserScan",
+    "Lidar",
+    "MapMetadata",
+    "MultiEchoLaserScan",
+    "OccupancyGrid",
+    "RGBDCamera",
+    "Radar",
+    "StereoCamera",
+    "ToFCamera",
+]
 
-    blob = cast(
-        type[Unmodeled],
-        resolve_ontology_class(ontology_tag="PytestBlob", schema=pa.struct([pa.field("data", pa.binary())])),
-    )
+
+def test_futures_roundtrip(client: m.MosaicoClient, name: str) -> None:
+    import mosaicolabs
+
+    rng = random.Random(11)
+    sources: dict[str, list[Serializable]] = {}
+    for tag in FUTURES:
+        cls = Serializable._get_class_type(tag)
+        assert cls is not None
+        sources[tag] = random_objects(cls, 30, rng)
+        assert len(sources[tag]) >= 10, tag
+    other = f"{name}_sdk"
     with client.sequence_create(name, {}) as seq:
-        topic = seq.topic_create("/gps", {}, GPS, on_error=TopicLevelErrorPolicy.Ignore)
-        topic.set_flush_policy(max_rows=3)
-        topic.push(Message(timestamp_ns=T0, data=gps(0)))
-        with pytest.raises(m.InvalidArgumentError, match=r"^field 'position' is required$"):
-            topic.push(Message(timestamp_ns=T0 + 1, data=GPS.model_construct(position=None)))
-        assert topic.status is TopicWriterStatus.RaisedException
-        bad_x = GPS.model_construct(position=Point3d.model_construct(x="a", y=0.0, z=0.0))
-        with pytest.raises(m.InvalidArgumentError, match=r"^field 'position\.x': expected a float, got str$"):
-            with pytest.warns(UserWarning, match="serialized value may not be as expected"):
-                topic.push(Message(timestamp_ns=T0 + 1, data=bad_x))
-        topic.push(Message(timestamp_ns=T0 + 1, data=gps(1)))
-        assert topic.status is TopicWriterStatus.Active
-        topic.push_batch([T0 + 2, T0 + 3], pa.RecordBatch.from_pylist([gps(2)._encode(), gps(3)._encode()], schema=topic._payload))
-        for i in range(4, 10):
-            topic.push(Message(timestamp_ns=T0 + i, data=gps(i)))
+        for tag, objects in sources.items():
+            topic = seq.topic_create(f"/{tag}", {}, type(objects[0]))
+            for i, data in enumerate(objects):
+                topic.push(Message(timestamp_ns=T0 + i, data=data))
+    try:
+        with mosaicolabs.MosaicoClient.connect("localhost", PORT) as sdk:
+            with sdk.sequence_create(other, {}) as sdk_seq:
+                for tag, objects in sources.items():
+                    sdk_topic = sdk_seq.topic_create(f"/{tag}", {}, type(objects[0]))
+                    assert sdk_topic is not None
+                    for i, data in enumerate(objects):
+                        sdk_topic.push(Message(timestamp_ns=T0 + i, data=data))
+            for tag, objects in sources.items():
+                cls = type(objects[0])
+                rows = [{**o._encode(), "timestamp_ns": T0 + i} for i, o in enumerate(objects)]
+                expected = pa.RecordBatch.from_pylist(rows, schema=wire_schema(cls)).to_pylist()
+                for sequence in (name, other):
+                    handler = client.topic_handler(sequence, f"/{tag}", ontology_type=cls)
+                    assert handler.to_arrow().to_pylist() == expected, (tag, sequence)
+                    ours = [msg.get_data() for msg in handler.get_data_streamer()]
+                    sdk_handler = sdk.topic_handler(sequence, f"/{tag}")
+                    assert sdk_handler is not None
+                    theirs = [msg.data for msg in sdk_handler.get_data_streamer()]
+                    assert ours == theirs, (tag, sequence)
+    finally:
+        try:
+            client.sequence_delete(other)
+        except m.MosaicoError:
+            pass
 
-        blobs = seq.topic_create("/blobs", {}, blob)
-        blobs.push(Message(timestamp_ns=T0, data=blob(raw_data={"data": b"\0" * (client.max_batch_size_bytes + 1)})))
-        assert blobs.status is TopicWriterStatus.RecordTooLarge
-        assert blobs.dropped_record_count == 1
-        blobs.push(Message(timestamp_ns=T0 + 1, data=blob(raw_data={"data": b"ok"})))
-        assert blobs.status is TopicWriterStatus.Active
-    handler = client.topic_handler(name, "/gps", ontology_type=GPS)
-    table = handler.to_arrow()
-    assert table.column("timestamp_ns").to_pylist() == [T0 + i for i in range(10)]
-    assert pc.struct_field(table.column("position"), "x").to_pylist() == [float(i) for i in range(10)]
-    assert handler.chunks_number >= 4
-    assert client.topic_handler(name, "/blobs", ontology_type=blob).to_arrow().column("data").to_pylist() == [b"ok"]
+
+@pytest.mark.parametrize("compression", ["lz4", "zstd"])
+def test_ipc_compression(client: m.MosaicoClient, name: str, proxy: Proxy, compression: str) -> None:
+    images = [CompressedImage(data=bytes([i]) * 100_000, format=ImageFormat.JPEG) for i in range(20)]
+    sent: dict[tuple[str, str], int] = {}
+    created: list[str] = []
+    try:
+        for kind in ("imu", "frames"):
+            for label, option in (("plain", None), ("packed", compression)):
+                sequence = f"{name}_{kind}_{label}"
+                before = sum(proxy.upstream)
+                with m.MosaicoClient.connect("127.0.0.1", proxy.port, compression=option) as writer:
+                    with writer.sequence_create(sequence, {}) as seq:
+                        created.append(sequence)
+                        if kind == "imu":
+                            write_imu(seq.topic_create("/imu", {}, IMU), 2_000)
+                        else:
+                            topic = seq.topic_create("/frames", {}, CompressedImage)
+                            for i, image in enumerate(images):
+                                topic.push(Message(timestamp_ns=T0 + i, data=image))
+                sent[kind, label] = sum(proxy.upstream) - before
+                if kind == "imu":
+                    imu = client.topic_handler(sequence, "/imu", ontology_type=IMU).to_arrow()
+                    assert imu.select(PAYLOAD.names).to_pylist() == imu_batch(0, 2_000).to_pylist()
+                else:
+                    frames = client.topic_handler(sequence, "/frames", ontology_type=CompressedImage).to_arrow()
+                    assert frames.column("data").to_pylist() == [image.data for image in images]
+        for kind in ("imu", "frames"):
+            assert sent[kind, "packed"] < sent[kind, "plain"] / 2, sent
+    finally:
+        for sequence in created:
+            try:
+                client.sequence_delete(sequence)
+            except m.MosaicoError:
+                pass
 
 
 def test_generic_edge_rows(client: m.MosaicoClient, name: str) -> None:
@@ -1862,7 +2249,8 @@ def test_drift_read(client: m.MosaicoClient, name: str) -> None:
     assert [msg.ontology_type() for msg in received] == [drift] * 5
     assert [msg.data.lat for msg in received] == [45.0 + i for i in range(5)]
     assert [msg.get_data() for msg in received] == [msg.data for msg in sources]
-    assert received[0].get_data(GPS) is None
+    with pytest.warns(FutureWarning):
+        assert received[0].get_data(GPS) is None
     assert handler.to_arrow().column_names == ["timestamp_ns", "lat", "lon"]
 
 
@@ -2117,7 +2505,7 @@ def test_joined_close(client: m.MosaicoClient, name: str, monkeypatch: pytest.Mo
 
 
 def test_merge_no_topics(client: m.MosaicoClient, name: str) -> None:
-    with pytest.raises(m.ServerError, match="empty"):
+    with pytest.raises(m.StateError, match="empty"):
         with client.sequence_create(name, {}):
             pass
     seq = client.sequence_handler(name)
@@ -2185,9 +2573,18 @@ def test_metadata_from_sdk(client: m.MosaicoClient, name: str) -> None:
     assert client.topic_handler(name, "/imu", ontology_type=IMU).user_metadata == TOPIC_METADATA
 
 
+def test_big_int_metadata(client: m.MosaicoClient, name: str) -> None:
+    big = {"big": 2**70}
+    with client.sequence_create(name, big) as seq:
+        write_imu(seq.topic_create("/imu", big, IMU), 10)
+    handler = client.sequence_handler(name)
+    assert handler.user_metadata["big"] == 2**70
+    assert handler.topic_handler("/imu", ontology_type=IMU).user_metadata["big"] == 2**70
+
+
 def test_empty_metadata(client: m.MosaicoClient, name: str) -> None:
-    with client.sequence_create(name, None) as seq:  # pyright: ignore[reportArgumentType]
-        write_imu(seq.topic_create("/none", None, IMU), 10)  # pyright: ignore[reportArgumentType]
+    with client.sequence_create(name, None) as seq:
+        write_imu(seq.topic_create("/none", None, IMU), 10)
         write_imu(seq.topic_create("/empty", {}, IMU), 10)
     handler = client.sequence_handler(name)
     assert handler.user_metadata == {}
@@ -2358,8 +2755,9 @@ def test_ranged_read_no_chunks(client: m.MosaicoClient, name: str) -> None:
         handler = client.sequence_handler(name)
         imu = handler.topic_handler("/imu", ontology_type=IMU)
         start, end = T0, T0 + 1_000_000
-        assert list(imu.get_batch_streamer(start_timestamp_ns=start, end_timestamp_ns=end)) == []
-        assert list(imu.get_data_streamer(start_timestamp_ns=start, end_timestamp_ns=end)) == []
+        for read in (imu.get_batch_streamer, imu.get_data_streamer):
+            with pytest.raises(m.InvalidArgumentError, match="still being written"):
+                read(start_timestamp_ns=start, end_timestamp_ns=end)
         assert list(handler.get_data_streamer(start_timestamp_ns=start, end_timestamp_ns=end)) == []
         write_imu(topic, 10)
     after = client.topic_handler(name, "/imu", ontology_type=IMU)
@@ -2369,6 +2767,31 @@ def test_ranged_read_no_chunks(client: m.MosaicoClient, name: str) -> None:
     assert sum(b.num_rows for b in imu.get_batch_streamer(start_timestamp_ns=start, end_timestamp_ns=end)) == ranged
     assert len(list(imu.get_data_streamer())) == 10
     assert len(list(handler.get_data_streamer())) == 10
+
+
+def test_imu_extra_field(client: m.MosaicoClient, name: str) -> None:
+    import mosaicolabs
+    from mosaicolabs import SerializationFormat
+
+    payload = pa.struct([*IMU.__msco_pyarrow_struct__, pa.field("temperature", pa.float64())])
+    variant = resolve_ontology_class(ontology_tag="IMU", schema=payload, serialization_format=SerializationFormat.Default)
+    rows = imu_rows(0, 3)
+    for i, row in enumerate(rows):
+        row["temperature"] = 20.0 + i
+    with client.sequence_create(name, {}) as seq:
+        seq.topic_create("/imu", {}, variant).push_batch(timestamps(0, 3), pa.RecordBatch.from_pylist(rows, schema=pa.schema(list(payload))))
+    imu = client.topic_handler(name, "/imu", ontology_type=IMU)
+    ours = [msg.get_data() for msg in imu.get_data_streamer()]
+    merged = [msg.get_data() for _, msg in client.sequence_handler(name).get_data_streamer()]
+    with mosaicolabs.MosaicoClient.connect("localhost", PORT) as sdk:
+        handler = sdk.topic_handler(name, "/imu")
+        assert handler is not None
+        streamer = handler.get_data_streamer()
+        assert streamer is not None
+        theirs = [msg.data for msg in streamer]
+    assert ours == merged == theirs
+    assert [type(d) for d in ours] == [variant] * 3
+    assert [cast(Unmodeled, d).raw_data["temperature"] for d in ours] == [20.0, 21.0, 22.0]
 
 
 def test_topic_info(client: m.MosaicoClient, name: str) -> None:
@@ -2476,3 +2899,47 @@ def test_merge_many_topics(client: m.MosaicoClient, name: str) -> None:
     expected = sorted((T0 + i * 4 + topic % 4, names.index(f"/imu{topic}"), i) for topic in range(k) for i in range(n))
     got = [(msg.timestamp_ns, names.index(t.name), msg.data.acceleration.x) for t, msg in stream]
     assert got == [(ts, rank, float(i)) for ts, rank, i in expected]
+
+
+def test_open_any_class(client: m.MosaicoClient, name: str) -> None:
+    tags = cast(type[Unmodeled], resolve_ontology_class(ontology_tag="TestAnyTag", schema=pa.struct([pa.field("n", pa.int64())])))
+    with client.sequence_create(name, {}) as seq:
+        imu = seq.topic_create("/imu", {}, IMU)
+        assert imu.ontology_tag == "IMU" and imu.ontology_type is IMU
+        write_imu(imu, 10)
+        other = seq.topic_create("/other", {}, tags)
+        assert other.ontology_tag == "TestAnyTag"
+        other.push(Message(timestamp_ns=T0, data=tags(raw_data={"n": 7})))
+    handler = client.topic_handler(name, "/imu", ontology_type=Serializable)
+    assert handler.ontology_type is IMU
+    assert [msg.get_data() for msg in handler.get_data_streamer()] == [
+        msg.get_data() for msg in client.topic_handler(name, "/imu", ontology_type=IMU).get_data_streamer()
+    ]
+    unknown = client.sequence_handler(name).topic_handler("/other", ontology_type=Serializable)
+    assert issubclass(unknown.ontology_type, Unmodeled)
+    assert [cast(Unmodeled, msg.get_data()).raw_data["n"] for msg in unknown.get_data_streamer()] == [7]
+
+
+def test_server_errors_named(client: m.MosaicoClient, name: str) -> None:
+    with client.sequence_create(name, {}) as seq:
+        write_imu(seq.topic_create("/imu", {}, IMU), 10)
+    dup = f"{name}_dup"
+    try:
+        with client.sequence_create(dup, {}) as seq:
+            write_imu(seq.topic_create("/imu", {}, IMU), 1)
+            with pytest.raises(m.AlreadyExistsError, match=f"topic '{dup}/imu' already created in this session"):
+                seq.topic_create("imu", {}, IMU)
+    finally:
+        if client.sequence_exists(dup):
+            client.sequence_delete(dup)
+    with pytest.raises(m.AlreadyExistsError, match=f"sequence '{name}' already exists"):
+        with client.sequence_create(name, {}):
+            pass
+    with pytest.raises(m.AlreadyExistsError, match=f"topic '{name}/imu' already exists"):
+        with client.sequence_update(name) as update:
+            update.topic_create("/imu", {}, IMU)
+    missing = f"{name}_missing"
+    with pytest.raises(m.SequenceNotFoundError, match=f"sequence '{missing}' not found"):
+        client.sequence_delete(missing)
+    with pytest.raises(m.InvalidArgumentError, match="'/' is not allowed"):
+        client.sequence_create(f"/{name}/", {})

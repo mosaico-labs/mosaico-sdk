@@ -4,12 +4,14 @@ from ._errors import (
     ConnectError,
     InvalidArgumentError,
     MosaicoError,
+    NotFoundError,
     OntologyMismatchError,
     PermissionDeniedError,
     QueryTimeoutError,
     SchemaError,
     SequenceNotFoundError,
     ServerError,
+    StateError,
     StreamClosedError,
     StreamError,
     TopicNotFoundError,
@@ -30,7 +32,16 @@ from ._query import (
     TimestampRange,
     TopicCluster,
 )
-from ._image import decode_png, decode_png_batch, decode_png_table, encode_png, encode_png_batch, image_from_linear_pixels
+from ._image import (
+    decode_png,
+    decode_png_batch,
+    decode_png_batches,
+    decode_png_column,
+    encode_png,
+    encode_png_batch,
+    encode_png_column,
+    image_from_linear_pixels,
+)
 from ._views import CompressedImageView, HeaderView, ImageView, IMUView, QuaternionView, TimeView, Vector3dView
 from ._reader import (
     Message,
@@ -53,6 +64,7 @@ __all__ = [
     "Message",
     "MosaicoClient",
     "MosaicoError",
+    "NotFoundError",
     "OntologyMismatchError",
     "PermissionDeniedError",
     "QuaternionView",
@@ -76,6 +88,7 @@ __all__ = [
     "SequenceUpdater",
     "SequenceWriter",
     "ServerError",
+    "StateError",
     "StreamClosedError",
     "StreamError",
     "TimeView",
@@ -89,8 +102,10 @@ __all__ = [
     "Vector3dView",
     "decode_png",
     "decode_png_batch",
-    "decode_png_table",
+    "decode_png_batches",
+    "decode_png_column",
     "encode_png",
     "encode_png_batch",
+    "encode_png_column",
     "image_from_linear_pixels",
 ]

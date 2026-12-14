@@ -16,6 +16,7 @@ half = "2"
 png = "0.18"
 rayon = "1"
 tonic = { version = "0.14", default-features = false, features = ["channel", "tls-ring", "tls-native-roots", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 prost = "0.14"
 mosaicod-proto = { git = "https://github.com/mosaico-labs/mosaico", tag = "v0.8.0" }
 tokio = { version = "1", features = ["rt", "sync", "time"] }
@@ -25,6 +26,7 @@ http = "1"
 hyper-util = { version = "0.1", features = ["tokio", "client-legacy"] }
 tower = { version = "0.5", features = ["util"] }
 mosaico-core = { path = "mosaico-core" }
+mosaico-ontology = { path = "mosaico-ontology" }
 pyo3 = "0.30"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }

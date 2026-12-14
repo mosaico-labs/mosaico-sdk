@@ -1,6 +1,7 @@
+use std::borrow::Cow;
+use std::cell::Cell;
 use std::ffi::CStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::arrow::ffi::{RawBatch, import_schema};
 use crate::errors::{invalid, to_py};
@@ -17,7 +18,7 @@ use arrow_array::{
 };
 use arrow_buffer::{Buffer, ScalarBuffer};
 use arrow_schema::{DataType, FieldRef, Schema};
-use mosaico_core::RowValue;
+use mosaico_core::{Row, RowEncoder, RowValue};
 use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::{PyException, PyOverflowError};
 use pyo3::prelude::*;
@@ -34,7 +35,19 @@ type F16 = <Float16Type as ArrowPrimitiveType>::Native;
 
 pub(crate) struct Stager {
     members: Vec<Member>,
-    capacity: AtomicUsize,
+}
+
+thread_local! {
+    static SPARE: Cell<Option<Row>> = const { Cell::new(None) };
+}
+
+pub(crate) fn take_row() -> Row {
+    SPARE.with(Cell::take).unwrap_or_default()
+}
+
+pub(crate) fn put_row(mut row: Row) {
+    row.clear();
+    SPARE.with(|spare| spare.set(Some(row)));
 }
 
 struct Member {
@@ -101,7 +114,7 @@ fn native(format: &CStr) -> bool {
 enum Kind {
     Bool,
     Int(&'static str, i128, i128),
-    UInt(&'static str, i128),
+    UInt(&'static str, u64),
     Float(Width),
     Str,
     Bytes,
@@ -155,6 +168,41 @@ fn is_a(value: &Bound<'_, PyAny>, kind: &Py<PyType>) -> bool {
     value.is_instance(kind.bind(value.py())).unwrap_or(false)
 }
 
+type Models = Option<&'static Py<PyType>>;
+
+static BASE_MODEL: PyOnceLock<Py<PyType>> = PyOnceLock::new();
+
+fn base_model(py: Python<'_>) -> Models {
+    if let Some(base) = BASE_MODEL.get(py) {
+        return Some(base);
+    }
+    let base = py
+        .import("sys")
+        .and_then(|sys| sys.getattr("modules"))
+        .and_then(|modules| modules.get_item("pydantic"))
+        .and_then(|pydantic| pydantic.getattr("BaseModel"))
+        .ok()?
+        .cast_into::<PyType>()
+        .ok()?
+        .unbind();
+    Some(BASE_MODEL.get_or_init(py, || base))
+}
+
+fn is_model(value: &Bound<'_, PyAny>, models: Models) -> bool {
+    models.is_some_and(|base| unsafe {
+        pyo3::ffi::PyType_IsSubtype(value.get_type_ptr(), base.as_ptr().cast()) != 0
+    })
+}
+
+fn model_fields<'py>(value: &Bound<'py, PyAny>) -> Result<Bound<'py, PyDict>, Problem> {
+    let py = value.py();
+    value
+        .getattr(pyo3::intern!(py, "__dict__"))
+        .map_err(|e| Problem::failed(py, e))?
+        .cast_into::<PyDict>()
+        .map_err(|_| Problem::new(format!("{} has no field dict", type_name(value))))
+}
+
 pub(crate) struct Problem {
     path: Vec<String>,
     text: Text,
@@ -163,6 +211,7 @@ pub(crate) struct Problem {
 enum Text {
     Required,
     NullItem,
+    Indirect,
     Other(String),
     Raised(PyErr),
 }
@@ -196,6 +245,10 @@ impl Problem {
         self
     }
 
+    pub(crate) fn is_indirect(&self) -> bool {
+        matches!(self.text, Text::Indirect)
+    }
+
     pub(crate) fn into_message(self) -> PyResult<String> {
         let path: Vec<&str> = self.path.iter().rev().map(String::as_str).collect();
         let path = path.join(".");
@@ -203,6 +256,7 @@ impl Problem {
             Text::Raised(error) => return Err(error),
             Text::Required => format!("field '{path}' is required"),
             Text::NullItem => format!("field '{path}' has a null item"),
+            Text::Indirect => format!("field '{path}' cannot be read field by field"),
             Text::Other(text) if path.is_empty() => format!("cannot convert the message: {text}"),
             Text::Other(text) => format!("field '{path}': {text}"),
         })
@@ -224,20 +278,22 @@ impl Stager {
             .filter(|(i, _)| *i != at)
             .map(|(_, f)| member(py, f))
             .collect::<Option<Vec<_>>>()?;
-        Some(Self {
-            members,
-            capacity: AtomicUsize::new(16),
-        })
+        Some(Self { members })
     }
 
-    pub(crate) fn stage(&self, row: &Bound<'_, PyAny>) -> Result<Vec<RowValue>, Problem> {
-        let mut out = Vec::with_capacity(self.capacity.load(Ordering::Relaxed));
-        let dict = row
-            .cast::<PyDict>()
-            .map_err(|_| Problem::new(format!("expected a dict, got {}", type_name(row))))?;
-        stage_dict(&self.members, dict, false, &mut out)?;
-        self.capacity.store(out.len(), Ordering::Relaxed);
-        Ok(out)
+    pub(crate) fn stage(&self, value: &Bound<'_, PyAny>, row: &mut Row) -> Staged {
+        row.clear();
+        if let Ok(dict) = value.cast::<PyDict>() {
+            return stage_dict(&self.members, dict, false, None, row);
+        }
+        let models = base_model(value.py());
+        if is_model(value, models) {
+            return stage_dict(&self.members, &model_fields(value)?, false, models, row);
+        }
+        Err(Problem::new(format!(
+            "expected a dict, got {}",
+            type_name(value)
+        )))
     }
 }
 
@@ -321,20 +377,28 @@ fn items<'py>(
             )
         };
     }
+    macro_rules! uints {
+        ($builder:ty, $kind:ty, $name:literal) => {
+            build!(
+                <$builder>::with_capacity(len),
+                |v| uint_in(&v, $name, <$kind>::MAX.into())? as $kind
+            )
+        };
+    }
     Ok(match kind {
         Block::Bool => build!(BooleanBuilder::with_capacity(len), |v| as_bool(&v)?),
         Block::Str => {
             let mut builder = StringBuilder::with_capacity(len, len * 8);
             for v in values {
-                if v.is_none() {
+                if let Ok(text) = v.cast::<PyString>() {
+                    builder.append_value(text.to_str().map_err(|e| Problem::failed(v.py(), e))?);
+                } else if v.is_none() {
                     if !item.nullable {
                         return Err(Problem::of(Text::NullItem));
                     }
                     builder.append_null();
-                } else if let Ok(s) = v.cast::<PyString>() {
-                    builder.append_value(s.to_str().map_err(|e| Problem::failed(v.py(), e))?);
                 } else {
-                    builder.append_value(as_str(&v)?);
+                    builder.append_value(str_of(&v)?);
                 }
             }
             Arc::new(builder.finish())
@@ -342,15 +406,15 @@ fn items<'py>(
         Block::Bytes => {
             let mut builder = BinaryBuilder::with_capacity(len, len * 8);
             for v in values {
-                if v.is_none() {
+                if let Ok(bytes) = v.cast::<PyBytes>() {
+                    builder.append_value(bytes.as_bytes());
+                } else if v.is_none() {
                     if !item.nullable {
                         return Err(Problem::of(Text::NullItem));
                     }
                     builder.append_null();
-                } else if let Ok(b) = v.cast::<PyBytes>() {
-                    builder.append_value(b.as_bytes());
                 } else {
-                    builder.append_value(as_bytes(&v)?);
+                    builder.append_value(bytes_of(&v)?);
                 }
             }
             Arc::new(builder.finish())
@@ -359,10 +423,10 @@ fn items<'py>(
         Block::I16 => ints!(Int16Builder, i16, "int16", i16::MIN.into()),
         Block::I32 => ints!(Int32Builder, i32, "int32", i32::MIN.into()),
         Block::I64 => ints!(Int64Builder, i64, "int64", i64::MIN.into()),
-        Block::U8 => ints!(UInt8Builder, u8, "uint8", 0),
-        Block::U16 => ints!(UInt16Builder, u16, "uint16", 0),
-        Block::U32 => ints!(UInt32Builder, u32, "uint32", 0),
-        Block::U64 => ints!(UInt64Builder, u64, "uint64", 0),
+        Block::U8 => uints!(UInt8Builder, u8, "uint8"),
+        Block::U16 => uints!(UInt16Builder, u16, "uint16"),
+        Block::U32 => uints!(UInt32Builder, u32, "uint32"),
+        Block::U64 => uints!(UInt64Builder, u64, "uint64"),
         Block::F16 => build!(Float16Builder::with_capacity(len), |v| F16::from_f64(
             as_float(&v, Width::Half)?
         )),
@@ -431,7 +495,7 @@ fn kind(py: Python<'_>, data_type: &DataType) -> Option<Kind> {
         DataType::UInt8 => Kind::UInt("uint8", u8::MAX.into()),
         DataType::UInt16 => Kind::UInt("uint16", u16::MAX.into()),
         DataType::UInt32 => Kind::UInt("uint32", u32::MAX.into()),
-        DataType::UInt64 => Kind::UInt("uint64", u64::MAX.into()),
+        DataType::UInt64 => Kind::UInt("uint64", u64::MAX),
         DataType::Float16 => Kind::Float(Width::Half),
         DataType::Float32 => Kind::Float(Width::Single),
         DataType::Float64 => Kind::Float(Width::Double),
@@ -455,7 +519,8 @@ fn stage_dict(
     members: &[Member],
     dict: &Bound<'_, PyDict>,
     nested: bool,
-    out: &mut Vec<RowValue>,
+    models: Models,
+    out: &mut Row,
 ) -> Staged {
     let py = dict.py();
     let failed = |e: PyErr, name: &Bound<'_, PyString>| Problem::failed(py, e).within(name);
@@ -468,20 +533,31 @@ fn stage_dict(
                 .map_err(|e| failed(e, name))?;
         }
         match item {
-            Some(item) => m.stage(&item, out),
-            None => m.stage(&py.None().into_bound(py), out),
+            Some(item) => m.stage(&item, models, out),
+            None => m.stage(&py.None().into_bound(py), models, out),
         }
         .map_err(|e| e.within(name))?;
     }
     Ok(())
 }
 
-fn stage_struct(members: &[Member], value: &Bound<'_, PyAny>, out: &mut Vec<RowValue>) -> Staged {
+fn stage_struct(
+    members: &[Member],
+    value: &Bound<'_, PyAny>,
+    models: Models,
+    out: &mut Row,
+) -> Staged {
+    if models.is_some() {
+        if !is_model(value, models) {
+            return Err(Problem::of(Text::Indirect));
+        }
+        return stage_dict(members, &model_fields(value)?, false, models, out);
+    }
     if let Ok(dict) = value.cast::<PyDict>() {
-        return stage_dict(members, dict, true, out);
+        return stage_dict(members, dict, true, models, out);
     }
     if !value.is_instance_of::<PyTuple>() && is_sequence(value) {
-        return stage_pairs(members, value, out);
+        return stage_pairs(members, value, models, out);
     }
     let Ok(tuple) = value.cast::<PyTuple>() else {
         return Err(Problem::new(format!(
@@ -498,12 +574,18 @@ fn stage_struct(members: &[Member], value: &Bound<'_, PyAny>, out: &mut Vec<RowV
     }
     let py = value.py();
     for (m, item) in members.iter().zip(tuple.iter()) {
-        m.stage(&item, out).map_err(|e| e.within(m.name.bind(py)))?;
+        m.stage(&item, models, out)
+            .map_err(|e| e.within(m.name.bind(py)))?;
     }
     Ok(())
 }
 
-fn stage_pairs(members: &[Member], value: &Bound<'_, PyAny>, out: &mut Vec<RowValue>) -> Staged {
+fn stage_pairs(
+    members: &[Member],
+    value: &Bound<'_, PyAny>,
+    models: Models,
+    out: &mut Row,
+) -> Staged {
     let py = value.py();
     let items = value
         .try_iter()
@@ -539,7 +621,7 @@ fn stage_pairs(members: &[Member], value: &Bound<'_, PyAny>, out: &mut Vec<RowVa
             }
             _ => none.clone(),
         };
-        m.stage(&item, out).map_err(|e| e.within(name))?;
+        m.stage(&item, models, out).map_err(|e| e.within(name))?;
     }
     Ok(())
 }
@@ -556,7 +638,7 @@ fn pair<'py>(item: &Bound<'py, PyAny>) -> Result<Pair<'py>, Problem> {
 }
 
 impl Member {
-    fn stage(&self, value: &Bound<'_, PyAny>, out: &mut Vec<RowValue>) -> Staged {
+    fn stage(&self, value: &Bound<'_, PyAny>, models: Models, out: &mut Row) -> Staged {
         if value.is_none() {
             if !self.nullable {
                 return Err(Problem::of(Text::Required));
@@ -567,26 +649,44 @@ impl Member {
         let staged = match &self.kind {
             Kind::Bool => RowValue::Bool(as_bool(value)?),
             Kind::Int(name, min, max) => RowValue::Int(int_in(value, name, *min, *max)? as i64),
-            Kind::UInt(name, max) => RowValue::UInt(int_in(value, name, 0, *max)? as u64),
+            Kind::UInt(name, max) => RowValue::UInt(uint_in(value, name, *max)?),
             Kind::Float(width) => RowValue::Float(as_float(value, *width)?),
-            Kind::Str => RowValue::Str(as_str(value)?),
-            Kind::Bytes => RowValue::Bytes(as_bytes(value)?),
+            Kind::Str => {
+                match str_of(value)? {
+                    Cow::Borrowed(text) => out.push_str(text),
+                    Cow::Owned(text) => out.push_string(text),
+                }
+                return Ok(());
+            }
+            Kind::Bytes => {
+                match bytes_of(value)? {
+                    Cow::Borrowed(bytes) => out.push_bytes(bytes),
+                    Cow::Owned(bytes) => out.push_vec(bytes),
+                }
+                return Ok(());
+            }
             Kind::Struct(members) => {
                 out.push(RowValue::Present);
-                return stage_struct(members, value, out);
+                return stage_struct(members, value, models, out);
             }
             Kind::List(member) => {
+                if models.is_some() && !value.is_instance_of::<PyList>() {
+                    return Err(Problem::of(Text::Indirect));
+                }
                 if let Some(items) = block(value, member, false)? {
                     out.push(RowValue::Items(items));
                     return Ok(());
                 }
                 let at = out.len();
                 out.push(RowValue::Len(0));
-                let n = each(value, false, |v| member.stage(v, out).map_err(item))?;
-                out[at] = RowValue::Len(n);
+                let n = each(value, false, |v| member.stage(v, models, out).map_err(item))?;
+                out.set(at, RowValue::Len(n));
                 return Ok(());
             }
             Kind::Fixed(size, member) => {
+                if models.is_some() && !value.is_instance_of::<PyList>() {
+                    return Err(Problem::of(Text::Indirect));
+                }
                 if let Some(items) = block(value, member, true)? {
                     if items.len() != *size {
                         return Err(Problem::new(format!(
@@ -599,11 +699,11 @@ impl Member {
                 }
                 let at = out.len();
                 out.push(RowValue::Len(0));
-                let n = each(value, true, |v| member.stage(v, out).map_err(item))?;
+                let n = each(value, true, |v| member.stage(v, models, out).map_err(item))?;
                 if n != *size {
                     return Err(Problem::new(format!("expected {size} values, got {n}")));
                 }
-                out[at] = RowValue::Len(n);
+                out.set(at, RowValue::Len(n));
                 return Ok(());
             }
         };
@@ -689,7 +789,33 @@ fn int_in(value: &Bound<'_, PyAny>, name: &str, min: i128, max: i128) -> Result<
     Ok(n)
 }
 
+fn small_int(value: &Bound<'_, PyAny>) -> Option<i128> {
+    if !value.is_exact_instance_of::<PyInt>() {
+        return None;
+    }
+    let mut overflow = 0;
+    let n = unsafe { pyo3::ffi::PyLong_AsLongLongAndOverflow(value.as_ptr(), &mut overflow) };
+    (overflow == 0).then_some(n.into())
+}
+
+fn uint_in(value: &Bound<'_, PyAny>, name: &str, max: u64) -> Result<u64, Problem> {
+    if value.is_exact_instance_of::<PyInt>() {
+        let n = unsafe { pyo3::ffi::PyLong_AsUnsignedLongLong(value.as_ptr()) };
+        if n != u64::MAX || unsafe { pyo3::ffi::PyErr_Occurred().is_null() } {
+            if n > max {
+                return Err(Problem::new(format!("value {n} does not fit {name}")));
+            }
+            return Ok(n);
+        }
+        unsafe { pyo3::ffi::PyErr_Clear() };
+    }
+    Ok(int_in(value, name, 0, max.into())? as u64)
+}
+
 fn as_int(value: &Bound<'_, PyAny>) -> Result<i128, Problem> {
+    if let Some(n) = small_int(value) {
+        return Ok(n);
+    }
     let py = value.py();
     if value.is_instance_of::<PyBool>() {
         return Err(Problem::new("expected an integer, got bool"));
@@ -723,10 +849,16 @@ fn as_int(value: &Bound<'_, PyAny>) -> Result<i128, Problem> {
         .map_err(|_| Problem::new(format!("value {number} is too large")))
 }
 
+#[inline]
 fn as_float(value: &Bound<'_, PyAny>, width: Width) -> Result<f64, Problem> {
-    if let Ok(float) = value.cast::<PyFloat>() {
-        return Ok(float.value());
+    match value.cast::<PyFloat>() {
+        Ok(float) => Ok(float.value()),
+        Err(_) => other_float(value, width),
     }
+}
+
+#[cold]
+fn other_float(value: &Bound<'_, PyAny>, width: Width) -> Result<f64, Problem> {
     if value.is_instance_of::<PyInt>() {
         return int_float(value, width);
     }
@@ -753,9 +885,12 @@ fn as_float(value: &Bound<'_, PyAny>, width: Width) -> Result<f64, Problem> {
 }
 
 fn int_float(value: &Bound<'_, PyAny>, width: Width) -> Result<f64, Problem> {
-    let n = value
-        .extract::<i128>()
-        .map_err(|_| Problem::new(format!("value {value} is too large")))?;
+    let n = match small_int(value) {
+        Some(n) => n,
+        None => value
+            .extract::<i128>()
+            .map_err(|_| Problem::new(format!("value {value} is too large")))?,
+    };
     let (bits, limit) = match width {
         Width::Single => (32, 1_i128 << 24),
         Width::Half | Width::Double => (64, 1_i128 << 53),
@@ -768,18 +903,25 @@ fn int_float(value: &Bound<'_, PyAny>, width: Width) -> Result<f64, Problem> {
     Ok(n as f64)
 }
 
-fn as_str(value: &Bound<'_, PyAny>) -> Result<String, Problem> {
+fn str_of<'a>(value: &'a Bound<'_, PyAny>) -> Result<Cow<'a, str>, Problem> {
     if let Ok(text) = value.cast::<PyString>() {
         return text
             .to_str()
-            .map(str::to_owned)
+            .map(Cow::Borrowed)
             .map_err(|e| Problem::failed(value.py(), e));
     }
-    let bytes = if let Ok(bytes) = value.cast::<PyBytes>() {
-        bytes.as_bytes().to_vec()
-    } else if let Ok(bytes) = value.cast::<PyByteArray>() {
-        bytes.to_vec()
-    } else if value.is_instance_of::<PyMemoryView>() {
+    let not_utf8 = || Problem::new("bytes are not a UTF-8 string");
+    if let Ok(bytes) = value.cast::<PyBytes>() {
+        return std::str::from_utf8(bytes.as_bytes())
+            .map(Cow::Borrowed)
+            .map_err(|_| not_utf8());
+    }
+    if let Ok(bytes) = value.cast::<PyByteArray>() {
+        return std::str::from_utf8(unsafe { bytes.as_bytes() })
+            .map(|text| Cow::Owned(text.to_owned()))
+            .map_err(|_| not_utf8());
+    }
+    let bytes = if value.is_instance_of::<PyMemoryView>() {
         view_bytes(value)?
     } else {
         return Err(Problem::new(format!(
@@ -787,31 +929,37 @@ fn as_str(value: &Bound<'_, PyAny>) -> Result<String, Problem> {
             type_name(value)
         )));
     };
-    String::from_utf8(bytes).map_err(|_| Problem::new("bytes are not a UTF-8 string"))
+    String::from_utf8(bytes)
+        .map(Cow::Owned)
+        .map_err(|_| not_utf8())
 }
 
 fn view_bytes(value: &Bound<'_, PyAny>) -> Result<Vec<u8>, Problem> {
+    let py = value.py();
+    if let Ok(buffer) = PyBuffer::<u8>::get(value) {
+        return buffer.to_vec(py).map_err(|e| Problem::failed(py, e));
+    }
     value
         .call_method0("tobytes")
         .and_then(|bytes| Ok(bytes.cast_into::<PyBytes>()?.as_bytes().to_vec()))
-        .map_err(|e| Problem::failed(value.py(), e))
+        .map_err(|e| Problem::failed(py, e))
 }
 
-fn as_bytes(value: &Bound<'_, PyAny>) -> Result<Vec<u8>, Problem> {
+fn bytes_of<'a>(value: &'a Bound<'_, PyAny>) -> Result<Cow<'a, [u8]>, Problem> {
     if let Ok(bytes) = value.cast::<PyBytes>() {
-        return Ok(bytes.as_bytes().to_vec());
+        return Ok(Cow::Borrowed(bytes.as_bytes()));
     }
     if let Ok(text) = value.cast::<PyString>() {
         return text
             .to_str()
-            .map(|s| s.as_bytes().to_vec())
+            .map(|s| Cow::Borrowed(s.as_bytes()))
             .map_err(|e| Problem::failed(value.py(), e));
     }
     if let Ok(bytes) = value.cast::<PyByteArray>() {
-        return Ok(bytes.to_vec());
+        return Ok(Cow::Owned(bytes.to_vec()));
     }
     if value.is_instance_of::<PyMemoryView>() {
-        return view_bytes(value);
+        return view_bytes(value).map(Cow::Owned);
     }
     Err(Problem::new(format!(
         "expected bytes, got {}",
@@ -864,19 +1012,28 @@ pub(crate) fn encode_rows(
             rows.len()
         )));
     }
+    let mut encoder = RowEncoder::new(schema).map_err(to_py)?;
+    let mut values = take_row();
     let staged = rows
         .iter()
         .zip(timestamps)
-        .map(|(row, timestamp_ns)| {
-            stager
-                .stage(&row)
-                .map(|values| (timestamp_ns, values))
-                .map_err(|problem| match problem.into_message() {
-                    Ok(message) => invalid(message),
-                    Err(error) => error,
-                })
-        })
-        .collect::<PyResult<Vec<_>>>()?;
-    let batch = mosaico_core::encode_rows(schema, &staged).map_err(to_py)?;
-    Ok(RawBatch::new(batch))
+        .try_for_each(|(row, timestamp_ns)| {
+            let staged = match stager.stage(&row, &mut values) {
+                Err(problem) if problem.is_indirect() => {
+                    match row.call_method0(pyo3::intern!(py, "_encode")) {
+                        Ok(encoded) => stager.stage(&encoded, &mut values),
+                        Err(error) => Err(Problem::failed(py, error)),
+                    }
+                }
+                staged => staged,
+            };
+            staged.map_err(|problem| match problem.into_message() {
+                Ok(message) => invalid(message),
+                Err(error) => error,
+            })?;
+            encoder.push(timestamp_ns, &values).map_err(to_py)
+        });
+    put_row(values);
+    staged?;
+    Ok(RawBatch::new(encoder.finish().map_err(to_py)?))
 }

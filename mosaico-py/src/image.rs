@@ -1,9 +1,10 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use arrow_array::{RecordBatch, make_array};
+use arrow_array::{ArrayRef, BinaryArray, RecordBatch, make_array};
 use mosaico_ontology::Pixels;
 use pyo3::prelude::*;
+use pyo3::pybacked::PyBackedBytes;
 use pyo3::types::PyBytes;
 
 use crate::arrow::copy::copy;
@@ -46,6 +47,43 @@ pub(crate) fn decode_png<'py>(py: Python<'py>, data: &[u8]) -> PyResult<Bound<'p
         .detach(|| mosaico_ontology::decode_png(data))
         .map_err(to_py)?;
     Ok(PyBytes::new(py, &decoded))
+}
+
+#[pyfunction]
+pub(crate) fn encode_png_column(
+    py: Python<'_>,
+    images: Vec<(PyBackedBytes, i64, i64)>,
+) -> PyResult<RawBatch> {
+    let pixels = images
+        .iter()
+        .map(|(data, height, stride)| {
+            Ok(Pixels {
+                data,
+                height: dimension("height", *height)?,
+                stride: dimension("stride", *stride)?,
+            })
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let column = py
+        .detach(|| mosaico_ontology::encode_png_column(&pixels))
+        .map_err(to_py)?;
+    column_batch(column)
+}
+
+#[pyfunction]
+pub(crate) fn decode_png_column(py: Python<'_>, images: Vec<PyBackedBytes>) -> PyResult<RawBatch> {
+    let images: Vec<&[u8]> = images.iter().map(|image| &image[..]).collect();
+    let column = py
+        .detach(|| mosaico_ontology::decode_png_column(&images))
+        .map_err(to_py)?;
+    column_batch(column)
+}
+
+fn column_batch(column: BinaryArray) -> PyResult<RawBatch> {
+    let column: ArrayRef = Arc::new(column);
+    RecordBatch::try_from_iter([("data", column)])
+        .map(RawBatch::new)
+        .map_err(|e| invalid(e.to_string()))
 }
 
 fn unshared(input: &RecordBatch, out: RecordBatch) -> PyResult<RecordBatch> {

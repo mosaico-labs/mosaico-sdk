@@ -999,6 +999,7 @@ dependencies = [
  "hyper-util",
  "mosaicod-proto",
  "prost",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",

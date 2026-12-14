@@ -33,8 +33,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(write::check_user_metadata, m)?)?;
     m.add_function(wrap_pyfunction!(values::encode_rows, m)?)?;
     m.add_function(wrap_pyfunction!(image::encode_png, m)?)?;
+    m.add_function(wrap_pyfunction!(image::encode_png_column, m)?)?;
     m.add_function(wrap_pyfunction!(image::encode_png_batch, m)?)?;
     m.add_function(wrap_pyfunction!(image::decode_png, m)?)?;
+    m.add_function(wrap_pyfunction!(image::decode_png_column, m)?)?;
     m.add_function(wrap_pyfunction!(image::decode_png_batch, m)?)?;
     m.add_function(wrap_pyfunction!(image::decode_png_batches, m)?)?;
     Ok(())

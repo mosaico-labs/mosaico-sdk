@@ -15,7 +15,7 @@ use crate::errors::{
 };
 use crate::record;
 use crate::runtime::{Closing, ProcessBound, enter, run, run_now, wait, wait_closing};
-use crate::values::Stager;
+use crate::values::{Problem, Stager, put_row, take_row};
 
 #[pyclass(frozen, module = "mosaico_rs._core")]
 pub(crate) struct SequenceWriter {
@@ -106,6 +106,15 @@ fn interrupted(py: Python<'_>, signal: PyErr, error: Error, convert: fn(Error) -
         signal.set_cause(py, Some(error));
     }
     signal
+}
+
+fn reject_problem(
+    py: Python<'_>,
+    writer: &mosaico_core::TopicWriter,
+    problem: Problem,
+) -> PyResult<()> {
+    let error = Error::invalid_argument(problem.into_message()?);
+    Err(to_py(wait(py, writer.reject(error))?))
 }
 
 fn push_value<T: Encode>(
@@ -399,19 +408,20 @@ impl TopicWriter {
         py: Python<'_>,
         timestamp_ns: i64,
         row: &Bound<'_, PyAny>,
-    ) -> PyResult<()> {
+    ) -> PyResult<bool> {
         let writer = self.0.get()?;
         let _entered = enter(self.2.id())?;
         let Some(stager) = &self.4 else {
             return Err(invalid("this topic does not take rows of values"));
         };
-        match stager.stage(row) {
-            Ok(values) => run_now(py, writer.push_values(timestamp_ns, &values)),
-            Err(problem) => {
-                let error = Error::invalid_argument(problem.into_message()?);
-                Err(to_py(wait(py, writer.reject(error))?))
-            }
-        }
+        let mut values = take_row();
+        let result = match stager.stage(row, &mut values) {
+            Ok(()) => run_now(py, writer.push_values(timestamp_ns, &values)).map(|()| true),
+            Err(problem) if problem.is_indirect() => Ok(false),
+            Err(problem) => reject_problem(py, writer, problem).map(|()| true),
+        };
+        put_row(values);
+        result
     }
 
     fn handle_error(&self, py: Python<'_>, reason: &str) -> PyResult<bool> {

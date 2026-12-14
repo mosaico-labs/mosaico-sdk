@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::slice::Iter;
 use std::sync::Arc;
 
@@ -28,8 +29,87 @@ pub enum RowValue {
     Int(i64),
     UInt(u64),
     Float(f64),
-    Str(String),
-    Bytes(Vec<u8>),
+    Str(Range<usize>),
+    Bytes(Range<usize>),
+    OwnedStr(Box<str>),
+    OwnedBytes(Box<[u8]>),
+}
+
+const SPAN_MAX: usize = 1 << 10;
+const KEPT_BYTES: usize = 1 << 16;
+const KEPT_VALUES: usize = 1 << 12;
+
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct Row {
+    values: Vec<RowValue>,
+    text: String,
+    bytes: Vec<u8>,
+}
+
+impl Row {
+    pub fn clear(&mut self) {
+        if self.values.capacity() > KEPT_VALUES {
+            self.values = Vec::new();
+        } else {
+            self.values.clear();
+        }
+        if self.text.capacity() > KEPT_BYTES {
+            self.text = String::new();
+        } else {
+            self.text.clear();
+        }
+        if self.bytes.capacity() > KEPT_BYTES {
+            self.bytes = Vec::new();
+        } else {
+            self.bytes.clear();
+        }
+    }
+
+    pub fn push(&mut self, value: RowValue) {
+        self.values.push(value);
+    }
+
+    pub fn push_str(&mut self, text: &str) {
+        if text.len() > SPAN_MAX {
+            self.values.push(RowValue::OwnedStr(text.into()));
+            return;
+        }
+        let start = self.text.len();
+        self.text.push_str(text);
+        self.values.push(RowValue::Str(start..self.text.len()));
+    }
+
+    pub fn push_string(&mut self, text: String) {
+        self.values.push(RowValue::OwnedStr(text.into_boxed_str()));
+    }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) {
+        if bytes.len() > SPAN_MAX {
+            self.values.push(RowValue::OwnedBytes(bytes.into()));
+            return;
+        }
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(bytes);
+        self.values.push(RowValue::Bytes(start..self.bytes.len()));
+    }
+
+    pub fn push_vec(&mut self, bytes: Vec<u8>) {
+        self.values
+            .push(RowValue::OwnedBytes(bytes.into_boxed_slice()));
+    }
+
+    pub fn set(&mut self, at: usize, value: RowValue) {
+        self.values[at] = value;
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
 }
 
 pub(crate) struct RowColumns {
@@ -120,19 +200,19 @@ impl RowColumns {
         })
     }
 
-    pub(crate) fn check(&self, values: &[RowValue]) -> Result<usize> {
-        let mut it = values.iter();
-        let size = check_slots(&self.slots, &mut it).map_err(Mismatch::into_error)?;
+    pub(crate) fn check(&self, row: &Row) -> Result<usize> {
+        let mut it = row.values.iter();
+        let size = check_slots(&self.slots, &mut it, row).map_err(Mismatch::into_error)?;
         if it.next().is_some() {
             return Err(Mismatch::new("has more values than the topic schema").into_error());
         }
         Ok(size)
     }
 
-    pub(crate) fn append(&mut self, values: &[RowValue]) {
-        let mut it = values.iter();
+    pub(crate) fn append(&mut self, row: &Row) {
+        let mut it = row.values.iter();
         for slot in &mut self.slots {
-            slot.col.append(&mut it);
+            slot.col.append(&mut it, row);
         }
     }
 
@@ -200,10 +280,10 @@ fn col(data_type: &DataType) -> std::result::Result<Col, String> {
     })
 }
 
-fn check_slots(slots: &[Slot], it: &mut Iter<'_, RowValue>) -> Checked {
+fn check_slots(slots: &[Slot], it: &mut Iter<'_, RowValue>, row: &Row) -> Checked {
     let mut size = 0;
     for slot in slots {
-        size += slot.check(it).map_err(|e| e.within(&slot.name))?;
+        size += slot.check(it, row).map_err(|e| e.within(&slot.name))?;
     }
     Ok(size)
 }
@@ -215,7 +295,7 @@ fn fits<T: TryFrom<V>, V: Copy + std::fmt::Display>(value: V, width: usize, kind
 }
 
 impl Slot {
-    fn check(&self, it: &mut Iter<'_, RowValue>) -> Checked {
+    fn check(&self, it: &mut Iter<'_, RowValue>, row: &Row) -> Checked {
         let value = it
             .next()
             .ok_or_else(|| Mismatch::new("is missing from the record"))?;
@@ -226,7 +306,7 @@ impl Slot {
                 Err(Mismatch::new("is required"))
             };
         }
-        self.col.check(value, it)
+        self.col.check(value, it, row)
     }
 
     fn check_items(&self, items: &ArrayRef) -> Checked {
@@ -260,7 +340,7 @@ impl Col {
         }
     }
 
-    fn check(&self, value: &RowValue, it: &mut Iter<'_, RowValue>) -> Checked {
+    fn check(&self, value: &RowValue, it: &mut Iter<'_, RowValue>, row: &Row) -> Checked {
         match (self, value) {
             (Col::Bool(_), RowValue::Bool(_)) => Ok(1),
             (Col::I8(_), RowValue::Int(v)) => fits::<i8, _>(*v, 1, "int8"),
@@ -274,15 +354,25 @@ impl Col {
             (Col::F16(_), RowValue::Float(_)) => Ok(2),
             (Col::F32(_), RowValue::Float(_)) => Ok(4),
             (Col::F64(_), RowValue::Float(_)) => Ok(8),
-            (Col::Utf8(_), RowValue::Str(text)) => Ok(text.len() + 4),
-            (Col::Binary(_), RowValue::Bytes(bytes)) => Ok(bytes.len() + 4),
-            (Col::Struct(s), RowValue::Present) => check_slots(&s.slots, it),
+            (Col::Utf8(_), RowValue::Str(range)) => row
+                .text
+                .get(range.clone())
+                .map(|text| text.len() + 4)
+                .ok_or_else(|| Mismatch::new("has a string that is not in the row")),
+            (Col::Binary(_), RowValue::Bytes(range)) => row
+                .bytes
+                .get(range.clone())
+                .map(|bytes| bytes.len() + 4)
+                .ok_or_else(|| Mismatch::new("has bytes that are not in the row")),
+            (Col::Utf8(_), RowValue::OwnedStr(text)) => Ok(text.len() + 4),
+            (Col::Binary(_), RowValue::OwnedBytes(bytes)) => Ok(bytes.len() + 4),
+            (Col::Struct(s), RowValue::Present) => check_slots(&s.slots, it, row),
             (Col::List(l), RowValue::Len(n)) => {
                 i32::try_from(*n)
                     .map_err(|_| Mismatch::new(format!("has too many values ({n})")))?;
                 let mut size = 4;
                 for _ in 0..*n {
-                    size += l.slot.check(it)?;
+                    size += l.slot.check(it, row)?;
                 }
                 Ok(size)
             }
@@ -295,7 +385,7 @@ impl Col {
                 }
                 let mut size = 0;
                 for _ in 0..*n {
-                    size += f.slot.check(it)?;
+                    size += f.slot.check(it, row)?;
                 }
                 Ok(size)
             }
@@ -416,7 +506,7 @@ impl Col {
         }
     }
 
-    fn append(&mut self, it: &mut Iter<'_, RowValue>) {
+    fn append(&mut self, it: &mut Iter<'_, RowValue>, row: &Row) {
         let Some(value) = it.next() else {
             return;
         };
@@ -434,23 +524,25 @@ impl Col {
             (Col::F16(b), RowValue::Float(v)) => b.append_value(half::f16::from_f64(*v)),
             (Col::F32(b), RowValue::Float(v)) => b.append_value(*v as f32),
             (Col::F64(b), RowValue::Float(v)) => b.append_value(*v),
-            (Col::Utf8(b), RowValue::Str(text)) => b.append_value(text),
-            (Col::Binary(b), RowValue::Bytes(bytes)) => b.append_value(bytes),
+            (Col::Utf8(b), RowValue::Str(range)) => b.append_value(&row.text[range.clone()]),
+            (Col::Binary(b), RowValue::Bytes(range)) => b.append_value(&row.bytes[range.clone()]),
+            (Col::Utf8(b), RowValue::OwnedStr(text)) => b.append_value(text),
+            (Col::Binary(b), RowValue::OwnedBytes(bytes)) => b.append_value(bytes),
             (Col::Struct(s), RowValue::Present) => {
                 s.nulls.append_non_null();
                 for slot in &mut s.slots {
-                    slot.col.append(it);
+                    slot.col.append(it, row);
                 }
             }
             (Col::List(l), RowValue::Len(n)) => {
                 for _ in 0..*n {
-                    l.slot.col.append(it);
+                    l.slot.col.append(it, row);
                 }
                 l.push_offset(*n);
             }
             (Col::Fixed(f), RowValue::Len(n)) => {
                 for _ in 0..*n {
-                    f.slot.col.append(it);
+                    f.slot.col.append(it, row);
                 }
                 f.nulls.append_non_null();
             }
@@ -546,8 +638,8 @@ impl RowValue {
             RowValue::Int(_) => "an integer",
             RowValue::UInt(_) => "an unsigned integer",
             RowValue::Float(_) => "a float",
-            RowValue::Str(_) => "a string",
-            RowValue::Bytes(_) => "bytes",
+            RowValue::Str(_) | RowValue::OwnedStr(_) => "a string",
+            RowValue::Bytes(_) | RowValue::OwnedBytes(_) => "bytes",
         }
     }
 }
@@ -579,24 +671,30 @@ mod tests {
         ])
     }
 
-    fn row(count: i64, point: Option<(f64, &str)>) -> Vec<RowValue> {
-        let mut values = vec![RowValue::Int(count)];
+    fn row(count: i64, point: Option<(f64, &str)>) -> Row {
+        let mut row = Row::default();
+        row.push(RowValue::Int(count));
         match point {
-            Some((x, label)) => values.extend([
-                RowValue::Present,
-                RowValue::Float(x),
-                RowValue::Str(label.into()),
-            ]),
-            None => values.push(RowValue::Null),
+            Some((x, label)) => {
+                row.push(RowValue::Present);
+                row.push(RowValue::Float(x));
+                row.push_str(label);
+            }
+            None => row.push(RowValue::Null),
         }
-        values.extend([
-            RowValue::Len(1),
-            RowValue::Str("a".into()),
-            RowValue::Len(2),
-            RowValue::Float(1.0),
-            RowValue::Null,
-        ]);
-        values
+        row.push(RowValue::Len(1));
+        row.push_str("a");
+        row.push(RowValue::Len(2));
+        row.push(RowValue::Float(1.0));
+        row.push(RowValue::Null);
+        row
+    }
+
+    fn of(values: Vec<RowValue>) -> Row {
+        Row {
+            values,
+            ..Row::default()
+        }
     }
 
     fn batch(columns: &mut RowColumns) -> RecordBatch {
@@ -631,17 +729,17 @@ mod tests {
     fn rows_checked_first() {
         let columns = RowColumns::new(&fields()).unwrap();
         let mut required = row(1, None);
-        required[0] = RowValue::Null;
+        required.values[0] = RowValue::Null;
         let message = columns.check(&required).unwrap_err().to_string();
         assert!(message.contains("field 'count' is required"), "{message}");
         let mut nested = row(1, Some((1.0, "p")));
-        nested[2] = RowValue::Null;
+        nested.values[2] = RowValue::Null;
         let message = columns.check(&nested).unwrap_err().to_string();
         assert!(message.contains("field 'point.x' is required"), "{message}");
         let message = columns.check(&row(70_000, None)).unwrap_err().to_string();
         assert!(message.contains("does not fit int16"), "{message}");
         let mut short = row(1, None);
-        short.pop();
+        short.values.pop();
         assert!(columns.check(&short).is_err());
         let mut long = row(1, None);
         long.push(RowValue::Null);
@@ -661,10 +759,10 @@ mod tests {
         let mut columns = RowColumns::new(&fields).unwrap();
         let xs: ArrayRef = Arc::new(arrow_array::Float64Array::from(vec![1.0, 2.0, 3.0]));
         let pair: ArrayRef = Arc::new(arrow_array::Int16Array::from(vec![Some(4), None]));
-        let values = vec![RowValue::Items(xs), RowValue::Items(pair.clone())];
+        let values = of(vec![RowValue::Items(xs), RowValue::Items(pair.clone())]);
         assert_eq!(columns.check(&values).unwrap(), 4 + 24 + 4);
         columns.append(&values);
-        let mixed = vec![RowValue::Len(1), RowValue::Float(9.0), RowValue::Null];
+        let mixed = of(vec![RowValue::Len(1), RowValue::Float(9.0), RowValue::Null]);
         columns.check(&mixed).unwrap();
         columns.append(&mixed);
         let arrays = columns.finish().unwrap();
@@ -677,7 +775,7 @@ mod tests {
         assert_eq!(arrays[1].as_fixed_size_list().values().null_count(), 3);
         let wrong: ArrayRef = Arc::new(arrow_array::Float32Array::from(vec![1.0]));
         let message = columns
-            .check(&[RowValue::Items(wrong), RowValue::Null])
+            .check(&of(vec![RowValue::Items(wrong), RowValue::Null]))
             .unwrap_err()
             .to_string();
         assert!(
@@ -687,10 +785,10 @@ mod tests {
         let nulls: ArrayRef = Arc::new(arrow_array::Float64Array::from(vec![None]));
         assert!(
             columns
-                .check(&[RowValue::Items(nulls), RowValue::Null])
+                .check(&of(vec![RowValue::Items(nulls), RowValue::Null]))
                 .is_err()
         );
-        let short = vec![RowValue::Null, RowValue::Items(pair.slice(0, 1))];
+        let short = of(vec![RowValue::Null, RowValue::Items(pair.slice(0, 1))]);
         assert!(columns.check(&short).is_err());
         let tags = Fields::from(vec![Field::new_list(
             "tags",
@@ -699,7 +797,7 @@ mod tests {
         )]);
         let mut columns = RowColumns::new(&tags).unwrap();
         let items: ArrayRef = Arc::new(arrow_array::StringArray::from(vec![Some("ab"), None]));
-        let values = vec![RowValue::Items(items)];
+        let values = of(vec![RowValue::Items(items)]);
         assert_eq!(columns.check(&values).unwrap(), 4 + 2 + 8);
         columns.append(&values);
         let arrays = columns.finish().unwrap();
@@ -721,6 +819,7 @@ mod tests {
             vec![RowValue::Len(0), RowValue::Len(0), RowValue::Null],
             vec![RowValue::Len(0), RowValue::Len(0), RowValue::Present],
         ] {
+            let values = of(values);
             columns.check(&values).unwrap();
             columns.append(&values);
         }
@@ -745,8 +844,121 @@ mod tests {
             Field::new("flag", DataType::Boolean, true),
         ]);
         let columns = RowColumns::new(&fields).unwrap();
-        let size = columns.check(&vec![RowValue::Null; 5]).unwrap();
+        let size = columns.check(&of(vec![RowValue::Null; 5])).unwrap();
         assert_eq!(size, 8 + 12 + 12 + 4 + 1);
+    }
+
+    #[test]
+    fn reused_row_encodes() {
+        let mut columns = RowColumns::new(&fields()).unwrap();
+        let mut row = Row::default();
+        for (count, label) in [(1, "first label"), (2, "é"), (3, "")] {
+            row.clear();
+            row.push(RowValue::Int(count));
+            row.push(RowValue::Present);
+            row.push(RowValue::Float(0.5));
+            row.push_str(label);
+            row.push(RowValue::Len(2));
+            row.push_str("t");
+            row.push_str(label);
+            row.push(RowValue::Null);
+            columns.check(&row).unwrap();
+            columns.append(&row);
+        }
+        let batch = batch(&mut columns);
+        let labels = batch.column(1).as_struct().column(1).as_string::<i32>();
+        assert_eq!(
+            labels.iter().collect::<Vec<_>>(),
+            vec![Some("first label"), Some("é"), Some("")]
+        );
+        let tags = batch.column(2).as_list::<i32>();
+        let tags = tags.values().as_string::<i32>();
+        assert_eq!(
+            tags.iter().collect::<Vec<_>>(),
+            vec![
+                Some("t"),
+                Some("first label"),
+                Some("t"),
+                Some("é"),
+                Some("t"),
+                Some("")
+            ]
+        );
+    }
+
+    #[test]
+    fn row_spans_checked() {
+        let fields = Fields::from(vec![
+            Field::new("s", DataType::Utf8, false),
+            Field::new("b", DataType::Binary, false),
+        ]);
+        let columns = RowColumns::new(&fields).unwrap();
+        let mut row = Row::default();
+        row.push_str("é");
+        row.push_bytes(b"ab");
+        assert_eq!(columns.check(&row).unwrap(), 2 + 4 + 2 + 4);
+        row.values[0] = RowValue::Str(0..1);
+        let message = columns.check(&row).unwrap_err().to_string();
+        assert!(message.contains("field 's' has a string"), "{message}");
+        row.values[0] = RowValue::Str(0..2);
+        row.values[1] = RowValue::Bytes(1..3);
+        let message = columns.check(&row).unwrap_err().to_string();
+        assert!(message.contains("field 'b' has bytes"), "{message}");
+    }
+
+    #[test]
+    fn large_values_owned() {
+        let fields = Fields::from(vec![
+            Field::new("s", DataType::Utf8, false),
+            Field::new("b", DataType::Binary, false),
+            Field::new("t", DataType::Utf8, false),
+            Field::new("v", DataType::Binary, false),
+        ]);
+        let mut columns = RowColumns::new(&fields).unwrap();
+        let text = "é".repeat(SPAN_MAX);
+        let bytes = vec![7; SPAN_MAX + 1];
+        let mut row = Row::default();
+        row.push_str(&text);
+        row.push_bytes(&bytes);
+        row.push_string("t".to_owned());
+        row.push_vec(b"v".to_vec());
+        assert!(matches!(row.values[0], RowValue::OwnedStr(_)));
+        assert!(matches!(row.values[1], RowValue::OwnedBytes(_)));
+        assert_eq!((row.text.capacity(), row.bytes.capacity()), (0, 0));
+        let size = columns.check(&row).unwrap();
+        assert_eq!(size, text.len() + bytes.len() + 1 + 1 + 16);
+        columns.append(&row);
+        let arrays = columns.finish().unwrap();
+        assert_eq!(arrays[0].as_string::<i32>().value(0), text);
+        assert_eq!(arrays[1].as_binary::<i32>().value(0), bytes);
+        assert_eq!(arrays[2].as_string::<i32>().value(0), "t");
+        assert_eq!(arrays[3].as_binary::<i32>().value(0), b"v");
+    }
+
+    #[test]
+    fn row_clear_frees_large() {
+        let mut row = Row::default();
+        row.push_str("small");
+        row.push_bytes(&[0; 16]);
+        row.clear();
+        assert!(row.is_empty());
+        assert!(row.text.capacity() >= 5 && row.bytes.capacity() >= 16);
+        for _ in 0..=KEPT_BYTES / SPAN_MAX {
+            row.push_str(&"x".repeat(SPAN_MAX));
+            row.push_bytes(&[0; SPAN_MAX]);
+        }
+        for _ in 0..=KEPT_VALUES {
+            row.push(RowValue::Null);
+        }
+        row.clear();
+        assert_eq!(
+            (
+                row.text.capacity(),
+                row.bytes.capacity(),
+                row.values.capacity()
+            ),
+            (0, 0, 0)
+        );
     }
 
     #[test]

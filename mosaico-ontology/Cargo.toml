@@ -6,7 +6,6 @@ edition = "2024"
 [dependencies]
 mosaico-core.workspace = true
 arrow-array.workspace = true
-arrow-buffer.workspace = true
 arrow-schema.workspace = true
 bytes.workspace = true
 png = { workspace = true, optional = true }
@@ -16,6 +15,7 @@ rayon = { workspace = true, optional = true }
 png = ["dep:png", "dep:rayon"]
 
 [dev-dependencies]
+arrow-buffer.workspace = true
 libc = "0.2"
 arrow-ipc.workspace = true
 arrow-select.workspace = true

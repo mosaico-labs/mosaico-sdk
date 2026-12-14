@@ -6,11 +6,15 @@ class ConnectError(MosaicoError, ConnectionError):
     pass
 
 
-class SequenceNotFoundError(MosaicoError):
+class NotFoundError(MosaicoError):
     pass
 
 
-class TopicNotFoundError(MosaicoError, ValueError):
+class SequenceNotFoundError(NotFoundError):
+    pass
+
+
+class TopicNotFoundError(NotFoundError, ValueError):
     pass
 
 
@@ -19,6 +23,10 @@ class InvalidArgumentError(MosaicoError, ValueError):
 
 
 class AlreadyExistsError(MosaicoError):
+    pass
+
+
+class StateError(MosaicoError):
     pass
 
 
