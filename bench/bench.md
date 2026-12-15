@@ -1,10 +1,10 @@
 # Old SDK vs new SDK
 
-Runs of 2026-12-14, made with the scripts in this folder (see `README.md`). The full results of each run are in `notes/bench2/`, outside the repos.
+Runs of 2026-12-14, made with the scripts in this folder (see `README.md`), except the new SDK's one-by-one writes: they come from runs of the new SDK alone on 2026-12-15, after a fix that made them faster. The full results of each run are in `notes/bench2/`, outside the repos.
 
 | Operation | Data | Old SDK | New SDK | Speedup |
 |---|---|---:|---:|---:|
-| Write messages one by one | 1M IMU messages | 59.7 s · 17k msg/s | 8.6 s · 116k msg/s | 6.9x |
+| Write messages one by one | 1M IMU messages | 59.7 s · 17k msg/s | 1.48 s · 678k msg/s | 40x |
 | Write camera frames as PNG | 1,000 frames, 640×480 | 5.4 s · 184 frames/s | 1.4 s · 712 frames/s | 3.9x |
 | Read, accessing fields (`msg.data`) | 1M IMU messages | 28.0 s · 36k msg/s | 0.41 s · 2.4M msg/s | 69x |
 | Read as full objects (`get_data()`) | 1M IMU messages | 28.1 s · 36k msg/s | 3.35 s · 300k msg/s | 8.4x |
@@ -15,13 +15,13 @@ Runs of 2026-12-14, made with the scripts in this folder (see `README.md`). The 
 
 | Message type | Write | Read (`msg.data`) | Read (`get_data()`) |
 |---|---:|---:|---:|
-| IMU | 6.9x | 69x | 8.4x |
-| MotionState | 6.9x | 48x | 9.2x |
-| BatteryState | 10.8x | 44x | 7.7x |
-| EncoderTicks | 10.0x | 12x | 5.8x |
-| RobotJoint | 8.4x | 22x | 7.1x |
-| FrameTransform | 7.6x | 33x | 6.7x |
-| CameraInfo | 7.5x | 82x | 8.6x |
+| IMU | 40x | 69x | 8.4x |
+| MotionState | 69x | 48x | 9.2x |
+| BatteryState | 48x | 44x | 7.7x |
+| EncoderTicks | 20x | 12x | 5.8x |
+| RobotJoint | 26x | 22x | 7.1x |
+| FrameTransform | 52x | 33x | 6.7x |
+| CameraInfo | 41x | 82x | 8.6x |
 
 **Notes**
 - **Setup:** Apple M5, Python 3.12, pyarrow 24, mosaicod running locally. Median of 3 runs (6 for images), alternating between the two SDKs. Old SDK: mosaicolabs 0.10.0.

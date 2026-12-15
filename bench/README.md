@@ -70,7 +70,7 @@ You need:
 - today's SDK in `target/bench2/venv-old`;
 - the new SDK in `target/bench2/venv-new`.
 
-Both venvs use Python 3.12 and the same versions of the shared packages, listed in `target/bench2/constraints.txt`: pyarrow 24, pydantic 2.13, numpy 2.4, pandas 3.1 and pillow 13. pyarrow 24 has no wheels for Python 3.15. `target/bench2/BUILD.txt` says where each SDK comes from. `--old` and `--new` choose other venvs.
+Both venvs use Python 3.12 and the same versions of the shared packages, listed in `target/bench2/constraints.txt`: pyarrow 24, pydantic 2.13, numpy 2.4, pandas 3.1 and pillow 13. pyarrow 24 has no wheels for Python 3.15. `target/bench2/BUILD.txt` says where each SDK comes from. `--old` and `--new` choose other venvs. `--sdks new` measures only the new SDK; the old venv still checks the seed sequences.
 
 Commands:
 

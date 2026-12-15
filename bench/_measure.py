@@ -23,6 +23,7 @@ VALUE_LINE = re.compile(r"(?P<label>.+): (?P<value>[\d.]+) (?P<unit>ms|MB)")
 parser = argparse.ArgumentParser()
 parser.add_argument("--old", type=Path, default=HERE.parent / "target" / "bench2" / "venv-old" / "bin" / "python")
 parser.add_argument("--new", type=Path, default=HERE.parent / "target" / "bench2" / "venv-new" / "bin" / "python")
+parser.add_argument("--sdks", default="old,new")
 parser.add_argument("--host", default="localhost")
 parser.add_argument("--port", type=int, default=6726)
 parser.add_argument("--only", default=",".join(GROUPS))
@@ -37,6 +38,9 @@ parser.add_argument("--dry-run", action="store_true")
 args = parser.parse_args()
 groups = set(args.only.split(","))
 sizes = [int(rows) for rows in args.rows.split(",")]
+sdks = [sdk for sdk in ("old", "new") if sdk in args.sdks.split(",")]
+if not sdks or set(args.sdks.split(",")) - {"old", "new"}:
+    parser.error("--sdks takes old, new or old,new")
 
 
 def plan() -> list:
@@ -202,22 +206,21 @@ def summary(records: list) -> str:
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for (scenario, label), runs in table.items():
-        old, new = runs["old"], runs["new"]
-        if not old or not new:
-            continue
-        unit = next(key for key in ("wall", "ms", "MB") if key in old[0])
+        old, new = sides = runs["old"], runs["new"]
+        unit = next(key for key in ("wall", "ms", "MB") if key in (old or new)[0])
         suffix = {"wall": "s", "ms": "ms", "MB": "MB"}[unit]
-        today, latest = median(old, unit), median(new, unit)
-        ratio = f"{today / latest:.2f}x" if latest else "-"
+        value = tuple(f"{median(side, unit):.2f} {suffix}" if side else "-" for side in sides)
+        ratio = f"{median(old, unit) / median(new, unit):.2f}x" if old and new and median(new, unit) else "-"
         cpu = server = ("-", "-")
         if unit == "wall":
-            cpu = tuple(f"{median(side, 'cpu'):.2f} s" for side in (old, new))
+            cpu = tuple(f"{median(side, 'cpu'):.2f} s" if side else "-" for side in sides)
             server = tuple(
-                "-" if side[0]["server_cpu"] is None else f"{median(side, 'server_cpu'):.2f} s" for side in (old, new)
+                f"{median(side, 'server_cpu'):.2f} s" if side and side[0]["server_cpu"] is not None else "-"
+                for side in sides
             )
-        rss = tuple(f"{max(record['rss_mb'] for record in side):.0f} MB" for side in (old, new))
+        rss = tuple(f"{max(record['rss_mb'] for record in side):.0f} MB" if side else "-" for side in sides)
         lines.append(
-            f"| {scenario} | {label} | {today:.2f} {suffix} | {latest:.2f} {suffix} | {ratio} "
+            f"| {scenario} | {label} | {value[0]} | {value[1]} | {ratio} "
             f"| {cpu[0]} | {cpu[1]} | {server[0]} | {server[1]} | {rss[0]} | {rss[1]} |"
         )
     return "\n".join(lines) + "\n"
@@ -256,11 +259,12 @@ if args.dry_run:
     print(f"seed with today's SDK: {', '.join(what) or '-'} ({counts})")
     for group, script_args in runs:
         print(f"{group:10} {' '.join(script_args)}")
+    used = "both SDKs" if len(sdks) == 2 else f"the {sdks[0]} SDK"
     if args.profile:
-        sdks = "both SDKs, pyinstrument" if args.profile == "python" else "the new SDK, macOS sample"
-        print(f"{len(runs)} scenarios, each run once with {sdks}")
+        how = f"{used}, pyinstrument" if args.profile == "python" else "the new SDK, macOS sample"
+        print(f"{len(runs)} scenarios, each run once with {how}")
     else:
-        print(f"{len(runs)} scenarios, each run with both SDKs: 1 warm-up + {args.repeat} runs (1 run from 10M rows)")
+        print(f"{len(runs)} scenarios, each run with {used}: 1 warm-up + {args.repeat} runs (1 run from 10M rows)")
     print(f"results: {args.out}")
     sys.exit()
 
@@ -283,11 +287,11 @@ with (args.out / "run.log").open("w") as log, (args.out / "results.jsonl").open(
             step([str(args.old), "-B", "-u", *seed], log)
         for number, (group, script_args) in enumerate(runs, 1):
             big = "--rows" in script_args and int(script_args[script_args.index("--rows") + 1]) >= 10_000_000
-            schedule = [] if big else [("old", True), ("new", True)]
+            schedule = [] if big else [(sdk, True) for sdk in sdks]
             for repeat in range(1 if big else args.repeat):
-                schedule += [(sdk, False) for sdk in (("old", "new") if repeat % 2 == 0 else ("new", "old"))]
+                schedule += [(sdk, False) for sdk in (sdks if repeat % 2 == 0 else sdks[::-1])]
             if args.profile:
-                schedule = [(sdk, False) for sdk in (("old", "new") if args.profile == "python" else ("new",))]
+                schedule = [(sdk, False) for sdk in (sdks if args.profile == "python" else ("new",))]
             print(f"[{number}/{len(runs)}] {' '.join(script_args)}", flush=True)
             for sdk, warmup in schedule:
                 wait_idle(pid)
